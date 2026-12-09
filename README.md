@@ -42,6 +42,17 @@ Double-click `launch_mac.command`, then:
    More Windows detail, including building a no-Python .exe:
    see WINDOWS.md.
 
+**Licensing rule:** the app only pulls photos automatically from
+openly licensed / public-domain sources — Wikimedia Commons, the
+Internet Archive, Openverse, and the Library of Congress (plus
+addresses on your own local network). Photos found anywhere else are
+never downloaded; they appear as links to view at the source, and a
+person should only save one of those if they have the right to use
+it. (General image search results don't carry reliable license
+metadata, so the pull is restricted to repositories whose content is
+open by policy, and the Serper image search also asks Google for
+Creative Commons filtered results.)
+
 In the simple version, the photos come to you: with a search key set
 up, the app **pulls candidate photos down itself** and shows them in
 the window one at a time, with **That's them / Not them** buttons.

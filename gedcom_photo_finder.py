@@ -368,7 +368,7 @@ def build_simple_report(text, cfg, out_dir: Path, do_search=False, pull=False):
         score = (f'<div><b>AI match estimate: {c["ai_score"]}/100</b> — {html.escape(str(c.get("ai_reason","")))}</div>'
                  if c.get("ai_score") is not None else "")
         link = c.get("source_page") or c.get("url")
-        pulled = f'<div><b>Photo pulled to this computer:</b> {html.escape(c["local_file"])}</div>' if c.get("local_file") else ""
+        pulled = f'<div><b>Photo pulled to this computer:</b> {html.escape(c["local_file"])}</div>' if c.get("local_file") else (f'<div>Not pulled: {html.escape(c["pull_blocked"])}</div>' if c.get("pull_blocked") else "")
         cand_html += (f'<div style="margin:10px 0;padding:10px;border:1px solid #ccc">{img}'
                       f'<div><a href="{html.escape(link)}" target="_blank">{html.escape(c.get("title") or link)}</a></div>'
                       f'<div>{html.escape(c.get("snippet","")[:300])}</div>{score}{pulled}</div>')
@@ -467,7 +467,8 @@ def _search_one(person: Person, provider: str, key: str, max_results=8):
                                     "image_url": "", "source_page": item.get("url", ""),
                                     "snippet": item.get("description", "")})
         elif provider == "serper":
-            body = json.dumps({"q": query, "num": max_results}).encode()
+            # tbs=sur:fmc asks Google to filter for Creative Commons results
+            body = json.dumps({"q": query, "num": max_results, "tbs": "sur:fmc"}).encode()
             headers = {"X-API-KEY": key, "Content-Type": "application/json"}
             data = _http_json("https://google.serper.dev/images", headers=headers, data=body)
             for item in data.get("images", []):
@@ -546,12 +547,35 @@ def _slug(text):
     return re.sub(r"[^a-z0-9]+", "_", (text or "person").lower()).strip("_") or "person"
 
 
+# Only these sources are treated as openly licensed / public domain for
+# AUTOMATIC pulling: Wikimedia Commons (CC / public domain), the Internet
+# Archive, Openverse (CC aggregator) and the Library of Congress. Photos
+# anywhere else stay link-only in the report — a person may open them at
+# the source, and may only save one if they have the right to use it.
+# Loopback / private-network addresses are also allowed: those are the
+# user's own machines, not web content.
+OPEN_PULL_SUFFIXES = ("wikimedia.org", "archive.org", "openverse.org", "loc.gov")
+
+
+def _host_open_for_pull(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1") or host.startswith(("192.168.", "10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.30.", "172.31.")):
+        return True
+    return any(host == s or host.endswith("." + s) for s in OPEN_PULL_SUFFIXES)
+
+
 def download_candidates(person: Person, candidates: list, base_dir: Path, max_photos=8):
     """Download candidate photos for one person into base_dir/found/<person>/.
-    Uses the full image URL when the search provider gives one, otherwise
-    the thumbnail. Returns the candidates with 'local_file' filled in.
-    This only fetches images the search API already returned for this
-    person's name — a human still decides which one is really them."""
+    Only openly licensed sources are pulled automatically (see
+    OPEN_PULL_SUFFIXES); every other candidate is marked
+    'pull_blocked' and stays a link. Uses the full image URL when the
+    search provider gives one, otherwise the thumbnail. A human still
+    decides which pulled photo is really them."""
     folder = Path(base_dir) / "found" / _slug(person.clean_name)
     folder.mkdir(parents=True, exist_ok=True)
     done = 0
@@ -561,6 +585,9 @@ def download_candidates(person: Person, candidates: list, base_dir: Path, max_ph
         src = c.get("url") if re.search(r"\.(jpe?g|png|gif|webp)(\?|$)", c.get("url", ""), re.I) else ""
         src = src or c.get("image_url") or ""
         if not src:
+            continue
+        if not (_host_open_for_pull(src) or _host_open_for_pull(c.get("source_page", ""))):
+            c["pull_blocked"] = "not an openly licensed source — link only"
             continue
         try:
             req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0 (GEDCOM Photo Finder)"})
@@ -647,7 +674,7 @@ def build_report(people, objects, cfg, out_dir: Path, include_living=False, do_s
             score = (f'<div><b>AI match estimate: {c["ai_score"]}/100</b> — {html.escape(str(c.get("ai_reason","")))}</div>'
                      if c.get("ai_score") is not None else "")
             link = c.get("source_page") or c.get("url")
-            pulled = f'<div><b>Photo pulled to this computer:</b> {html.escape(c["local_file"])}</div>' if c.get("local_file") else ""
+            pulled = f'<div><b>Photo pulled to this computer:</b> {html.escape(c["local_file"])}</div>' if c.get("local_file") else (f'<div>Not pulled: {html.escape(c["pull_blocked"])}</div>' if c.get("pull_blocked") else "")
             cand_html += (f'<div style="margin:10px 0;padding:10px;border:1px solid #ccc">{img}'
                           f'<div><a href="{html.escape(link)}" target="_blank">{html.escape(c.get("title") or link)}</a></div>'
                           f'<div>{html.escape(c.get("snippet","")[:300])}</div>{score}{pulled}</div>')
@@ -784,6 +811,28 @@ def save_config(cfg):
 # Simple large-print window (Tkinter, built into Python on Mac)
 # --------------------------------------------------------------------------
 
+# Shared look for all windows: warm paper background, white cards,
+# deep-green primary buttons, large calm type.
+UI_BG = "#f5f1e8"
+UI_CARD = "#ffffff"
+UI_INK = "#243b33"
+UI_MUTED = "#6f7568"
+UI_ACCENT = "#2f7d5c"
+UI_ACCENT_DARK = "#256349"
+UI_BTN = "#eae4d6"
+
+
+def _btn(parent, text, font, command, primary=False):
+    import tkinter as tk
+    if primary:
+        return tk.Button(parent, text=text, font=font, command=command,
+                         bg=UI_ACCENT, fg="white", activebackground=UI_ACCENT_DARK,
+                         activeforeground="white", relief="flat", borderwidth=0,
+                         highlightthickness=0, cursor="hand2")
+    return tk.Button(parent, text=text, font=font, command=command,
+                     bg=UI_BTN, fg=UI_INK, activebackground="#ddd5c2",
+                     relief="flat", borderwidth=0, highlightthickness=0, cursor="hand2")
+
 def run_gui():
     import tkinter as tk
     from tkinter import filedialog, messagebox
@@ -793,12 +842,15 @@ def run_gui():
     root = tk.Tk()
     root.title(APP_NAME)
     root.geometry("760x640")
+    root.configure(bg=UI_BG)
     big = ("Helvetica", 15)
     bigb = ("Helvetica", 15, "bold")
 
-    tk.Label(root, text=APP_NAME, font=("Helvetica", 22, "bold")).pack(pady=12)
+    tk.Label(root, text=APP_NAME, font=("Helvetica", 22, "bold"),
+             bg=UI_BG, fg=UI_INK).pack(pady=12)
     tk.Label(root, text="Find which people in your family tree have no photo,\n"
-                        "then search for them one at a time.", font=big).pack()
+                        "then search for them one at a time.", font=big,
+             bg=UI_BG, fg=UI_MUTED).pack()
 
     state = {"ged": tk.StringVar(value=""), "status": tk.StringVar(value="Step 1: choose your family tree (.ged) file.")}
 
@@ -811,11 +863,13 @@ def run_gui():
 
     # Simplest path: no file at all. Type whatever you know, press Search.
     tk.Label(root, text="Or just type a name — and anything else you happen to know:",
-             font=bigb).pack(pady=(6, 2))
+             font=bigb, bg=UI_BG, fg=UI_INK).pack(pady=(6, 2))
     ask_var = tk.StringVar()
-    tk.Entry(root, textvariable=ask_var, font=("Helvetica", 16), width=52).pack(pady=2)
+    tk.Entry(root, textvariable=ask_var, font=("Helvetica", 16), width=52,
+             relief="flat", highlightthickness=2, highlightcolor=UI_ACCENT,
+             highlightbackground="#cfc8b8", bg=UI_CARD, fg=UI_INK).pack(pady=2, ipady=3)
     tk.Label(root, text="Example:  John Miller, Springfield, born 1904",
-             font=("Helvetica", 12)).pack()
+             font=("Helvetica", 12), bg=UI_BG, fg=UI_MUTED).pack()
 
     def ask():
         summary = build_simple_report(ask_var.get(), cfg, Path(__file__).with_name("output"),
@@ -827,14 +881,17 @@ def run_gui():
         state["status"].set(f"Searching for {summary['name']} with what you gave me. Opening results…")
         webbrowser.open(Path(summary["report"]).as_uri())
 
-    tk.Button(root, text="Search with just that", font=bigb, command=ask).pack(pady=8, ipadx=10, ipady=6)
-    tk.Label(root, text="— or use a whole family tree file —", font=big).pack(pady=4)
+    _btn(root, "Search with just that", bigb, ask, primary=True).pack(pady=8, ipadx=12, ipady=6)
+    tk.Label(root, text="— or use a whole family tree file —", font=big,
+             bg=UI_BG, fg=UI_MUTED).pack(pady=4)
 
-    tk.Button(root, text="1.  Choose family tree file (.ged)", font=bigb, command=choose).pack(pady=10, ipadx=10, ipady=6)
-    tk.Label(root, textvariable=state["ged"], font=("Helvetica", 11), wraplength=700).pack()
+    _btn(root, "1.  Choose family tree file (.ged)", bigb, choose).pack(pady=10, ipadx=12, ipady=6)
+    tk.Label(root, textvariable=state["ged"], font=("Helvetica", 11), wraplength=700,
+             bg=UI_BG, fg=UI_MUTED).pack()
     include_living = tk.BooleanVar(value=False)
     tk.Checkbutton(root, text="Also search for people who may still be living (only with their permission)",
-                   variable=include_living, font=big, wraplength=700).pack(pady=6)
+                   variable=include_living, font=big, wraplength=700,
+                   bg=UI_BG, fg=UI_INK, activebackground=UI_BG).pack(pady=6)
 
     # --- Settings: a separate, simple window just for the API keys ---
     PROVIDER_CHOICES = {
@@ -848,18 +905,19 @@ def run_gui():
         win = tk.Toplevel(root)
         win.title("Settings — API keys")
         win.geometry("620x860")
+        win.configure(bg=UI_BG)
         f = ("Helvetica", 13)
         fb = ("Helvetica", 13, "bold")
-        tk.Label(win, text="Settings", font=("Helvetica", 18, "bold")).pack(pady=10)
+        tk.Label(win, text="Settings", font=("Helvetica", 18, "bold"), bg=UI_BG, fg=UI_INK).pack(pady=10)
         tk.Label(win, text="You only do this once. Leave a key blank if you\n"
                            "don't have one — the program still works with search links.",
-                 font=f).pack()
+                 font=f, bg=UI_BG, fg=UI_INK).pack()
 
         keys_now = cfg.get("search_api_keys") or {}
         if cfg.get("search_api_key") and cfg.get("search_provider"):
             keys_now.setdefault(cfg["search_provider"].split(",")[0], cfg["search_api_key"])
 
-        tk.Label(win, text="Search service", font=fb).pack(anchor="w", padx=16, pady=(12, 0))
+        tk.Label(win, text="Search service", font=fb, bg=UI_BG, fg=UI_INK).pack(anchor="w", padx=16, pady=(12, 0))
         current = cfg.get("search_provider", "serper")
         label_now = next((k for k, v in PROVIDER_CHOICES.items() if v == current),
                          "Serper (free to start, best for photos)")
@@ -871,14 +929,14 @@ def run_gui():
                 ("Serper API key", "serper", "Free: 2,500 searches at serper.dev, no card"),
                 ("Tavily API key", "tavily", "Free: 1,000 searches a month at tavily.com, no card"),
                 ("Brave API key", "brave", "Paid service at brave.com/search/api, card required")):
-            tk.Label(win, text=label, font=fb).pack(anchor="w", padx=16, pady=(10, 0))
+            tk.Label(win, text=label, font=fb, bg=UI_BG, fg=UI_INK).pack(anchor="w", padx=16, pady=(10, 0))
             v = tk.StringVar(value=keys_now.get(pname, ""))
-            tk.Entry(win, textvariable=v, font=f, show="*").pack(fill="x", padx=16)
-            tk.Label(win, text=hint, font=("Helvetica", 11)).pack(anchor="w", padx=16)
+            tk.Entry(win, textvariable=v, font=f, show="*", relief="flat", highlightthickness=1, highlightbackground="#cfc8b8", bg=UI_CARD, fg=UI_INK).pack(fill="x", padx=16)
+            tk.Label(win, text=hint, font=("Helvetica", 11), bg=UI_BG, fg=UI_MUTED).pack(anchor="w", padx=16)
             key_vars[pname] = v
 
         tk.Label(win, text="AI service (optional — scores how likely a photo is the right person)",
-                 font=fb, wraplength=580).pack(anchor="w", padx=16, pady=(14, 0))
+                 font=fb, wraplength=580, bg=UI_BG, fg=UI_INK).pack(anchor="w", padx=16, pady=(14, 0))
         AI_PRESETS = {
             "Groq — free, recommended (fast, no card)": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
             "Google Gemini — free (no card; prompts may train Google models)": ("https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-3.5-flash-lite"),
@@ -889,16 +947,17 @@ def run_gui():
                            if b and b == cfg.get("ai_base_url", "")), "Custom — I'll type the address and model")
         preset_var = tk.StringVar(value=preset_now)
         tk.Label(win, text="Pick a service and it fills the address and model for you:",
-                 font=f).pack(anchor="w", padx=16, pady=(8, 0))
+                 font=f, bg=UI_BG, fg=UI_INK).pack(anchor="w", padx=16, pady=(8, 0))
         tk.OptionMenu(win, preset_var, *AI_PRESETS.keys(),
                       command=lambda _v: apply_preset()).pack(fill="x", padx=16)
         ai_vars = {}
         for label, key in (("AI address (e.g. https://api.openai.com/v1)", "ai_base_url"),
                            ("AI API key", "ai_api_key"),
                            ("AI model name", "ai_model")):
-            tk.Label(win, text=label, font=f).pack(anchor="w", padx=16, pady=(6, 0))
+            tk.Label(win, text=label, font=f, bg=UI_BG, fg=UI_INK).pack(anchor="w", padx=16, pady=(6, 0))
             v = tk.StringVar(value=cfg.get(key, ""))
-            tk.Entry(win, textvariable=v, font=f,
+            tk.Entry(win, textvariable=v, font=f, relief="flat", highlightthickness=1,
+                     highlightbackground="#cfc8b8", bg=UI_CARD, fg=UI_INK,
                      show="*" if key == "ai_api_key" else "").pack(fill="x", padx=16)
             ai_vars[key] = v
 
@@ -922,12 +981,11 @@ def run_gui():
             state["status"].set("Settings saved.")
             win.destroy()
 
-        tk.Button(win, text="Save settings", font=("Helvetica", 15, "bold"),
-                  command=save).pack(pady=10, ipadx=12, ipady=6)
-        tk.Button(win, text="Cancel", font=f, command=win.destroy).pack()
+        _btn(win, "Save settings", ("Helvetica", 15, "bold"), save,
+             primary=True).pack(pady=10, ipadx=14, ipady=6)
+        _btn(win, "Cancel", f, win.destroy).pack(ipadx=10, ipady=3)
 
-    tk.Button(root, text="Settings (API keys)", font=bigb,
-              command=open_settings).pack(pady=8, ipadx=10, ipady=4)
+    _btn(root, "Settings (API keys)", bigb, open_settings).pack(pady=8, ipadx=12, ipady=5)
 
     def go():
         if not state["ged"].get():
@@ -947,9 +1005,10 @@ def run_gui():
                             f"{summary['missing']} do not. Opening your report…")
         webbrowser.open(Path(summary["report"]).as_uri())
 
-    tk.Button(root, text="2.  Find people without photos", font=("Helvetica", 17, "bold"),
-              command=go).pack(pady=12, ipadx=12, ipady=8)
-    tk.Label(root, textvariable=state["status"], font=big, wraplength=700).pack(pady=6)
+    _btn(root, "2.  Find people without photos", ("Helvetica", 17, "bold"), go,
+         primary=True).pack(pady=12, ipadx=14, ipady=8)
+    tk.Label(root, textvariable=state["status"], font=big, wraplength=700,
+             bg=UI_BG, fg=UI_MUTED).pack(pady=6)
     root.mainloop()
 
 
@@ -966,25 +1025,33 @@ def run_gui_simple():
     cfg = load_config()
     root = tk.Tk()
     root.title("Find Family Photos")
-    root.geometry("760x880")
+    root.geometry("760x950")
+    root.configure(bg=UI_BG)
     big = ("Helvetica", 16)
     bigb = ("Helvetica", 18, "bold")
     out_dir = Path(__file__).with_name("output")
     out_dir.mkdir(exist_ok=True)
     has_key = bool(cfg.get("search_api_key") or cfg.get("search_api_keys"))
 
-    tk.Label(root, text="Find Family Photos", font=("Helvetica", 24, "bold")).pack(pady=10)
+    tk.Label(root, text="Find Family Photos", font=("Helvetica", 26, "bold"),
+             bg=UI_BG, fg=UI_INK).pack(pady=(16, 2))
     tk.Label(root, text="Type a person's name — just the name is enough.",
-             font=big).pack()
+             font=big, bg=UI_BG, fg=UI_MUTED).pack()
     text_var = tk.StringVar()
-    entry = tk.Entry(root, textvariable=text_var, font=("Helvetica", 18), width=44)
-    entry.pack(pady=8)
+    entry = tk.Entry(root, textvariable=text_var, font=("Helvetica", 18), width=44,
+                     relief="flat", highlightthickness=2, highlightcolor=UI_ACCENT,
+                     highlightbackground="#cfc8b8", bg=UI_CARD, fg=UI_INK)
+    entry.pack(pady=10, ipady=4)
     entry.focus_set()
     status = tk.StringVar(value="")
     info = tk.StringVar(value="")
-    img_label = tk.Label(root)
-    img_label.pack(pady=6)
-    tk.Label(root, textvariable=info, font=big, wraplength=700, justify="center").pack(pady=4)
+    card = tk.Frame(root, bg=UI_CARD, highlightthickness=1,
+                    highlightbackground="#ddd5c2", highlightcolor="#ddd5c2")
+    card.pack(pady=8, padx=26, fill="x")
+    img_label = tk.Label(card, bg=UI_CARD)
+    img_label.pack(pady=10)
+    tk.Label(card, textvariable=info, font=big, wraplength=680, justify="center",
+             bg=UI_CARD, fg=UI_INK).pack(pady=(0, 10))
 
     S = {"queue": [], "pi": 0, "ci": 0, "cands": [], "img": None, "prepared": set()}
 
@@ -1005,7 +1072,7 @@ def run_gui_simple():
         try:
             from PIL import Image, ImageTk
             im = Image.open(path)
-            im.thumbnail((430, 430))
+            im.thumbnail((400, 400))
             S["img"] = ImageTk.PhotoImage(im)
             img_label.config(image=S["img"])
             return
@@ -1050,8 +1117,12 @@ def run_gui_simple():
         vis = visible_candidates(p)
         life = " — ".join(x for x in [p.birth_date, p.death_date] if x)
         if S["ci"] >= len(vis):
-            info.set(f"{p.clean_name}{(' (' + life + ')') if life else ''}\n"
-                     f"No photos pulled for this person. Press Next Person to move on.")
+            blocked = sum(1 for c in S["cands"] if c.get("pull_blocked"))
+            note = (f"Photos were found, but {blocked} of them sit on sites that are not "
+                    f"openly licensed, so they were not pulled. The helper report links "
+                    f"to them at the source." if blocked else
+                    "No photos pulled for this person. Press Next Person to move on.")
+            info.set(f"{p.clean_name}{(' (' + life + ')') if life else ''}\n" + note)
             show_photo(None)
             status.set("Tip: photos can only be pulled automatically when a search key "
                        "is set up in the helper version." if not has_key else "")
@@ -1098,13 +1169,14 @@ def run_gui_simple():
         if S["ci"] < len(vis):
             webbrowser.open(vis[S["ci"]].get("source_page") or vis[S["ci"]].get("url") or "")
 
-    btns = tk.Frame(root)
+    btns = tk.Frame(root, bg=UI_BG)
     btns.pack(pady=8)
-    tk.Button(btns, text="That's them", font=("Helvetica", 19, "bold"), command=thats_them).grid(row=0, column=0, padx=8, ipadx=10, ipady=6)
-    tk.Button(btns, text="Not them", font=bigb, command=not_them).grid(row=0, column=1, padx=8, ipadx=10, ipady=6)
-    tk.Button(btns, text="Next person", font=bigb, command=next_person).grid(row=0, column=2, padx=8, ipadx=10, ipady=6)
+    _btn(btns, "That's them", ("Helvetica", 19, "bold"), thats_them, primary=True).grid(row=0, column=0, padx=8, ipadx=12, ipady=7)
+    _btn(btns, "Not them", bigb, not_them).grid(row=0, column=1, padx=8, ipadx=12, ipady=7)
+    _btn(btns, "Next person", bigb, next_person).grid(row=0, column=2, padx=8, ipadx=12, ipady=7)
     tk.Button(root, text="Open the page this photo came from", font=("Helvetica", 12),
-              command=open_source).pack(pady=2)
+              command=open_source, bg=UI_BG, fg=UI_MUTED, relief="flat",
+              borderwidth=0, highlightthickness=0, cursor="hand2").pack(pady=2)
 
     def find():
         text = text_var.get().strip()
@@ -1128,8 +1200,7 @@ def run_gui_simple():
         except Exception as e:
             status.set(f"Something went wrong. Show this to whoever helps you: {e}")
 
-    tk.Button(root, text="Find Photos", font=("Helvetica", 19, "bold"),
-              command=find).pack(pady=8, ipadx=16, ipady=8)
+    _btn(root, "Find Photos", ("Helvetica", 19, "bold"), find, primary=True).pack(pady=8, ipadx=18, ipady=8)
     root.bind("<Return>", lambda _e: find())
 
     def pick_file():
@@ -1139,9 +1210,9 @@ def run_gui_simple():
             text_var.set(f)
             find()
 
-    tk.Button(root, text="or choose a family tree file", font=("Helvetica", 13),
-              command=pick_file).pack(pady=4)
-    tk.Label(root, textvariable=status, font=big, wraplength=700).pack(pady=8)
+    _btn(root, "or choose a family tree file", ("Helvetica", 13), pick_file).pack(pady=4, ipadx=8, ipady=3)
+    tk.Label(root, textvariable=status, font=big, wraplength=700,
+             bg=UI_BG, fg=UI_MUTED).pack(pady=8)
     root.mainloop()
 
 
