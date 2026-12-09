@@ -6,13 +6,18 @@
 # "GEDCOM Photo Finder" (helper), each a folder with an executable
 # of the same name inside. Copy a whole folder to any similar Linux
 # machine and run the executable — no Python needed there.
+# (Uses its own .venv-build virtual environment, so it also works on
+# systems where pip refuses system-wide installs, PEP 668.)
 cd "$(dirname "$0")"
 set -e
-python3 -m pip install --upgrade pyinstaller pillow
-python3 -m PyInstaller --noconfirm --windowed --name "Find Family Photos" \
+if [ ! -x .venv-build/bin/pyinstaller ]; then
+  python3 -m venv .venv-build
+  .venv-build/bin/pip install --upgrade pyinstaller pillow
+fi
+.venv-build/bin/pyinstaller --noconfirm --windowed --name "Find Family Photos" \
   --distpath dist-linux --workpath build/linux-simple --specpath build \
   app_simple.py
-python3 -m PyInstaller --noconfirm --windowed --name "GEDCOM Photo Finder" \
+.venv-build/bin/pyinstaller --noconfirm --windowed --name "GEDCOM Photo Finder" \
   --distpath dist-linux --workpath build/linux-helper --specpath build \
   gedcom_photo_finder.py
 echo
