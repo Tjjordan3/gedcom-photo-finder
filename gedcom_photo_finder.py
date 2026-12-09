@@ -818,9 +818,9 @@ def run_gui():
              font=("Helvetica", 12)).pack()
 
     def ask():
-        new_cfg = {k: e.get().strip() for k, e in fields.items()} if fields else load_config()
-        summary = build_simple_report(ask_var.get(), new_cfg, Path(__file__).with_name("output"),
-                                      do_search=bool(new_cfg.get("search_api_key")))
+        summary = build_simple_report(ask_var.get(), cfg, Path(__file__).with_name("output"),
+                                      do_search=bool(cfg.get("search_api_key") or cfg.get("search_api_keys")),
+                                      pull=True)
         if summary.get("needs"):
             state["status"].set(summary["message"])
             return
@@ -836,32 +836,90 @@ def run_gui():
     tk.Checkbutton(root, text="Also search for people who may still be living (only with their permission)",
                    variable=include_living, font=big, wraplength=700).pack(pady=6)
 
-    frame = tk.LabelFrame(root, text="Optional: search & AI API keys (leave blank to just get search links)", font=big)
-    frame.pack(fill="x", padx=16, pady=10)
-    fields = {}
-    for label, key, show in (("Search provider (brave / serper / tavily)", "search_provider", None),
-                             ("Search API key", "search_api_key", "*"),
-                             ("AI address (e.g. https://api.openai.com/v1)", "ai_base_url", None),
-                             ("AI API key", "ai_api_key", "*"),
-                             ("AI model name", "ai_model", None)):
-        tk.Label(frame, text=label, font=("Helvetica", 12)).pack(anchor="w", padx=8)
-        e = tk.Entry(frame, font=("Helvetica", 12), show=show or "")
-        e.insert(0, cfg.get(key, ""))
-        e.pack(fill="x", padx=8, pady=2)
-        fields[key] = e
+    # --- Settings: a separate, simple window just for the API keys ---
+    PROVIDER_CHOICES = {
+        "Serper (free to start, best for photos)": "serper",
+        "Tavily (free every month)": "tavily",
+        "Serper first, then Tavily if it runs out": "serper,tavily",
+        "Brave (paid, card required)": "brave",
+    }
+
+    def open_settings():
+        win = tk.Toplevel(root)
+        win.title("Settings — API keys")
+        win.geometry("620x640")
+        f = ("Helvetica", 13)
+        fb = ("Helvetica", 13, "bold")
+        tk.Label(win, text="Settings", font=("Helvetica", 18, "bold")).pack(pady=10)
+        tk.Label(win, text="You only do this once. Leave a key blank if you\n"
+                           "don't have one — the program still works with search links.",
+                 font=f).pack()
+
+        keys_now = cfg.get("search_api_keys") or {}
+        if cfg.get("search_api_key") and cfg.get("search_provider"):
+            keys_now.setdefault(cfg["search_provider"].split(",")[0], cfg["search_api_key"])
+
+        tk.Label(win, text="Search service", font=fb).pack(anchor="w", padx=16, pady=(12, 0))
+        current = cfg.get("search_provider", "serper")
+        label_now = next((k for k, v in PROVIDER_CHOICES.items() if v == current),
+                         "Serper (free to start, best for photos)")
+        prov_var = tk.StringVar(value=label_now)
+        tk.OptionMenu(win, prov_var, *PROVIDER_CHOICES.keys()).pack(fill="x", padx=16)
+
+        key_vars = {}
+        for label, pname, hint in (
+                ("Serper API key", "serper", "Free: 2,500 searches at serper.dev, no card"),
+                ("Tavily API key", "tavily", "Free: 1,000 searches a month at tavily.com, no card"),
+                ("Brave API key", "brave", "Paid service at brave.com/search/api, card required")):
+            tk.Label(win, text=label, font=fb).pack(anchor="w", padx=16, pady=(10, 0))
+            v = tk.StringVar(value=keys_now.get(pname, ""))
+            tk.Entry(win, textvariable=v, font=f, show="*").pack(fill="x", padx=16)
+            tk.Label(win, text=hint, font=("Helvetica", 11)).pack(anchor="w", padx=16)
+            key_vars[pname] = v
+
+        tk.Label(win, text="AI service (optional — scores how likely a photo is the right person)",
+                 font=fb, wraplength=580).pack(anchor="w", padx=16, pady=(14, 0))
+        ai_vars = {}
+        for label, key in (("AI address (e.g. https://api.openai.com/v1)", "ai_base_url"),
+                           ("AI API key", "ai_api_key"),
+                           ("AI model name", "ai_model")):
+            tk.Label(win, text=label, font=f).pack(anchor="w", padx=16, pady=(6, 0))
+            v = tk.StringVar(value=cfg.get(key, ""))
+            tk.Entry(win, textvariable=v, font=f,
+                     show="*" if key == "ai_api_key" else "").pack(fill="x", padx=16)
+            ai_vars[key] = v
+
+        def save():
+            new_keys = {k: v.get().strip() for k, v in key_vars.items() if v.get().strip()}
+            provider = PROVIDER_CHOICES[prov_var.get()]
+            cfg.update({
+                "search_provider": provider,
+                "search_api_keys": new_keys,
+                "search_api_key": new_keys.get(provider.split(",")[0], ""),
+                **{k: v.get().strip() for k, v in ai_vars.items()},
+            })
+            save_config(cfg)
+            state["status"].set("Settings saved.")
+            win.destroy()
+
+        tk.Button(win, text="Save settings", font=("Helvetica", 15, "bold"),
+                  command=save).pack(pady=16, ipadx=12, ipady=6)
+        tk.Button(win, text="Cancel", font=f, command=win.destroy).pack()
+
+    tk.Button(root, text="Settings (API keys)", font=bigb,
+              command=open_settings).pack(pady=8, ipadx=10, ipady=4)
 
     def go():
         if not state["ged"].get():
             messagebox.showinfo(APP_NAME, "Please choose a .ged file first.")
             return
-        new_cfg = {k: e.get().strip() for k, e in fields.items()}
-        save_config(new_cfg)
         try:
             people, objects = parse_gedcom(state["ged"].get())
             out_dir = Path(state["ged"].get()).with_name("photo-finder-output")
-            summary = build_report(people, objects, new_cfg, out_dir,
+            summary = build_report(people, objects, cfg, out_dir,
                                    include_living=include_living.get(),
-                                   do_search=bool(new_cfg.get("search_api_key")))
+                                   do_search=bool(cfg.get("search_api_key") or cfg.get("search_api_keys")),
+                                   pull=True)
         except Exception as e:
             messagebox.showerror(APP_NAME, f"Something went wrong:\n{e}")
             return

@@ -58,7 +58,12 @@ People who may still be living are skipped unless you tick the box
 
 ## Optional API keys
 
-Entered in the window, saved in `config.json` next to the program:
+In the helper version, press **Settings (API keys)** in the main
+window: a separate, simple settings window opens with one field per
+service (each labelled with where to get the key and what it costs),
+a dropdown for which search service to use first, and a Save button.
+Saved to `config.json` next to the program. The simple version has
+no settings window at all — it just reads that file.
 
 - **Search:** `serper` (2,500 free queries on signup, no card — best
   for testing; it has Google Images), `tavily` (1,000 free credits a

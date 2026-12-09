@@ -3,8 +3,13 @@ config.json
 
 # Build output
 dist/
+dist-linux/
+dist-standalone/
+build/
+.venv-build/
 __pycache__/
 *.pyc
+*.spec
 
 # Generated reports and family data — never commit these
 output/

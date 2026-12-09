@@ -49,6 +49,11 @@ itself — PyInstaller cannot cross-build:
   Produces both apps in `dist-standalone/`.
 - **Windows:** run `build_exe_windows.bat` on a Windows PC.
   Produces both apps in `dist\`.
+- **Linux:** run `bash build_linux.sh` on a Linux machine.
+  Produces both apps in `dist-linux/`. (Verified 2026-12-09 on the
+  development VM: both executables open their windows, and the helper
+  executable's command-line mode parsed a sample tree correctly.
+  Each app folder is about 50 MB with Python and Pillow bundled.)
 
 The simple app is built from `app_simple.py`, a two-line entry point
 that opens the simple window directly. With a frozen build, the
