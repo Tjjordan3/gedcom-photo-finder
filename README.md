@@ -1,8 +1,19 @@
 # GEDCOM Photo Finder
 
-Standalone (Python standard library only, nothing to install besides
-Python 3). Built for a Mac, for an older family historian: big print,
-two buttons, plain language.
+Standalone (Python standard library only, no packages to install).
+Built for an older family historian: big print, two buttons, plain
+language. Runs on Mac and Windows.
+
+## What you need
+
+- **To run it from this source code: Python 3.10 or newer**
+  (developed and tested on Python 3.12; free from
+  https://www.python.org/downloads/). Nothing else — no pip packages,
+  the program only uses Python's built-in libraries.
+- **To run a packaged app: nothing at all.** The standalone apps built
+  with the PyInstaller scripts in this repo have Python built in
+  (see PACKAGING.md). That's the version to hand to someone who
+  shouldn't have to install anything.
 
 ## Start it on a Mac
 
@@ -11,10 +22,27 @@ Double-click `launch_mac.command`, then:
 1. **Choose family tree file (.ged)**
 2. **Find people without photos**
 
-A report opens in the browser: everyone missing a photo, with one-click
-search links (Find a Grave, BillionGraves, FamilySearch, image search,
-obituaries, Internet Archive), plus a `missing_photos.csv` checklist in
-a `photo-finder-output` folder next to the tree file.
+## Start it on Windows
+
+1. Install Python 3.10 or newer from https://www.python.org/downloads/
+   On the first install screen, tick **"Add python.exe to PATH"**.
+2. Download this repo (green **Code** button → **Download ZIP**) and unzip it.
+3. Double-click a launcher:
+   - `launch_windows_simple.bat` — the simple version: type a name,
+     press **Find Photos**. That's the whole thing.
+   - `launch_windows_helper.bat` — the full helper window (API keys,
+     whole-tree reports).
+4. If a black window flashes and closes, Python is missing or the PATH
+   box wasn't ticked — reinstall with the box ticked. The launchers
+   pause with an explanation instead of vanishing when something fails.
+
+   More Windows detail, including building a no-Python .exe:
+   see WINDOWS.md.
+
+Either way, a report opens in the browser: everyone missing a photo,
+with one-click search links (Find a Grave, BillionGraves, FamilySearch,
+image search, obituaries, Internet Archive), plus a
+`missing_photos.csv` checklist in the output folder.
 
 People who may still be living are skipped unless you tick the box
 (only do that with their permission).
@@ -55,10 +83,10 @@ This writes a **new** .ged; the original is never touched.
   `"serper,tavily,brave"`, with per-provider keys in `search_api_keys`.
   Providers are tried in order; when a free tier runs dry, the next one
   takes over automatically.
-- **Cost shape:** roughly 2 search calls per missing person. A
-  31-person backlog is about 62 calls; Serper's 2,500 free queries
-  cover about 40 trees that size, and its $50 pack (50,000 queries)
-  covers hundreds.
+- **Cost shape:** roughly 2 search calls per missing person, so a
+  backlog of about 30 people costs about 60 calls. Serper's 2,500
+  free queries cover dozens of trees that size, and its $50 pack
+  (50,000 queries) covers hundreds.
 
 ## Command line report
 

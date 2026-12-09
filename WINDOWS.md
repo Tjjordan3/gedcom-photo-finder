@@ -5,7 +5,8 @@ it runs on Windows exactly as on a Mac. Only the launchers differ.
 
 ## Quick test (2 minutes)
 
-1. Install Python free from https://www.python.org/downloads/
+1. Install Python **3.10 or newer** (developed and tested on 3.12),
+   free from https://www.python.org/downloads/
    On the first install screen, tick **"Add python.exe to PATH"**.
 2. Download this repo (green **Code** button → **Download ZIP**), unzip it.
 3. Double-click one of:
