@@ -1055,7 +1055,7 @@ def run_gui_simple():
 
     tk.Label(root, text="Find Family Photos", font=("Helvetica", 26, "bold"),
              bg=UI_BG, fg=UI_INK).pack(pady=(16, 2))
-    tk.Label(root, text="Type a person's name — just the name is enough.",
+    tk.Label(root, text="Type a person's name",
              font=big, bg=UI_BG, fg=UI_MUTED).pack()
     text_var = tk.StringVar()
     entry = tk.Entry(root, textvariable=text_var, font=("Helvetica", 18), width=44,
@@ -1266,7 +1266,7 @@ def run_gui_simple_ctk():
 
     ctk.CTkLabel(root, text="Find Family Photos", font=_ctk_font(ctk, 28, True),
                  text_color=UI_INK).pack(pady=(18, 2))
-    ctk.CTkLabel(root, text="Type a person's name — just the name is enough.",
+    ctk.CTkLabel(root, text="Type a person's name",
                  font=_ctk_font(ctk, 16), text_color=UI_MUTED).pack()
     text_var = ctk.StringVar()
     entry = ctk.CTkEntry(root, textvariable=text_var, font=_ctk_font(ctk, 18),
