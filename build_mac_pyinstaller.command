@@ -5,7 +5,7 @@
 # and "GEDCOM Photo Finder.app" (helper), each with Python built in.
 cd "$(dirname "$0")"
 set -e
-python3 -m pip install --upgrade pyinstaller
+python3 -m pip install --upgrade pyinstaller pillow
 python3 -m PyInstaller --noconfirm --windowed --name "Find Family Photos" \
   --distpath dist-standalone --workpath build/mac-simple --specpath build \
   app_simple.py

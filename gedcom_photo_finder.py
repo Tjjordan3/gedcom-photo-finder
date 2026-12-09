@@ -338,7 +338,7 @@ def simple_search_queries(p: Person, extra_keywords=None):
     return out
 
 
-def build_simple_report(text, cfg, out_dir: Path, do_search=False):
+def build_simple_report(text, cfg, out_dir: Path, do_search=False, pull=False):
     """One-person report from free-form input. Returns a summary dict;
     summary['needs'] is set instead when there is not enough to search."""
     p, extra, needs = parse_free_input(text)
@@ -348,6 +348,8 @@ def build_simple_report(text, cfg, out_dir: Path, do_search=False):
     out_dir.mkdir(parents=True, exist_ok=True)
     queries = simple_search_queries(p, extra)
     candidates = ai_score(p, search_api(p, cfg, cache_path=out_dir / "search_cache.json"), cfg) if do_search else []
+    if pull and candidates:
+        candidates = download_candidates(p, candidates, out_dir)
     q = urllib.parse.quote_plus
     query_rows = "".join(
         f'<div style="margin:8px 0;font-size:18px">{html.escape(query)} &nbsp;—&nbsp; '
@@ -366,9 +368,10 @@ def build_simple_report(text, cfg, out_dir: Path, do_search=False):
         score = (f'<div><b>AI match estimate: {c["ai_score"]}/100</b> — {html.escape(str(c.get("ai_reason","")))}</div>'
                  if c.get("ai_score") is not None else "")
         link = c.get("source_page") or c.get("url")
+        pulled = f'<div><b>Photo pulled to this computer:</b> {html.escape(c["local_file"])}</div>' if c.get("local_file") else ""
         cand_html += (f'<div style="margin:10px 0;padding:10px;border:1px solid #ccc">{img}'
                       f'<div><a href="{html.escape(link)}" target="_blank">{html.escape(c.get("title") or link)}</a></div>'
-                      f'<div>{html.escape(c.get("snippet","")[:300])}</div>{score}</div>')
+                      f'<div>{html.escape(c.get("snippet","")[:300])}</div>{score}{pulled}</div>')
     doc = f"""<!doctype html><html><head><meta charset="utf-8"><title>Search: {html.escape(p.clean_name)}</title></head>
 <body style="font-family:Georgia,serif;font-size:19px;line-height:1.5;max-width:900px;margin:24px auto;padding:0 16px">
 <h1>Searching for {html.escape(p.clean_name)}</h1>
@@ -536,10 +539,85 @@ def ai_score(person: Person, candidates: list, cfg: dict):
 
 
 # --------------------------------------------------------------------------
+# Pull the actual photos down (no browser saving step)
+# --------------------------------------------------------------------------
+
+def _slug(text):
+    return re.sub(r"[^a-z0-9]+", "_", (text or "person").lower()).strip("_") or "person"
+
+
+def download_candidates(person: Person, candidates: list, base_dir: Path, max_photos=8):
+    """Download candidate photos for one person into base_dir/found/<person>/.
+    Uses the full image URL when the search provider gives one, otherwise
+    the thumbnail. Returns the candidates with 'local_file' filled in.
+    This only fetches images the search API already returned for this
+    person's name — a human still decides which one is really them."""
+    folder = Path(base_dir) / "found" / _slug(person.clean_name)
+    folder.mkdir(parents=True, exist_ok=True)
+    done = 0
+    for c in candidates:
+        if done >= max_photos:
+            break
+        src = c.get("url") if re.search(r"\.(jpe?g|png|gif|webp)(\?|$)", c.get("url", ""), re.I) else ""
+        src = src or c.get("image_url") or ""
+        if not src:
+            continue
+        try:
+            req = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0 (GEDCOM Photo Finder)"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = r.read(10 * 1024 * 1024 + 1)
+                ctype = r.headers.get_content_type() or ""
+            if len(data) > 10 * 1024 * 1024 or not data:
+                continue
+            ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
+                   "image/webp": ".webp"}.get(ctype)
+            if not ext:
+                m = re.search(r"\.(jpe?g|png|gif|webp)(\?|$)", src, re.I)
+                ext = "." + (m.group(1).lower().replace("jpeg", "jpg") if m else "jpg")
+            done += 1
+            path = folder / f"candidate_{done}{ext}"
+            path.write_bytes(data)
+            c["local_file"] = str(path)
+        except Exception:
+            continue  # a dead image link should never stop the person flow
+    return candidates
+
+
+def load_decisions(out_dir: Path):
+    path = Path(out_dir) / "decisions.json"
+    if path.exists():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            return {}
+    return {}
+
+
+def save_decision(out_dir: Path, person_key: str, candidate: dict, verdict: str):
+    """verdict: 'yes' (that's them) or 'no'. Saved immediately, so closing
+    the app never loses a decision, and 'no' photos are never shown again."""
+    decisions = load_decisions(out_dir)
+    entry = decisions.setdefault(person_key, {"yes": None, "no": []})
+    if verdict == "yes":
+        entry["yes"] = candidate.get("local_file") or candidate.get("url")
+    else:
+        entry["no"].append(candidate.get("local_file") or candidate.get("url"))
+    (Path(out_dir) / "decisions.json").write_text(json.dumps(decisions, indent=1), encoding="utf-8")
+    if verdict == "yes" and candidate.get("local_file"):
+        chosen = Path(out_dir) / "chosen"
+        chosen.mkdir(parents=True, exist_ok=True)
+        src = Path(candidate["local_file"])
+        dst = chosen / (_slug(person_key) + src.suffix)
+        dst.write_bytes(src.read_bytes())
+        return str(dst)
+    return None
+
+
+# --------------------------------------------------------------------------
 # Reports
 # --------------------------------------------------------------------------
 
-def build_report(people, objects, cfg, out_dir: Path, include_living=False, do_search=False):
+def build_report(people, objects, cfg, out_dir: Path, include_living=False, do_search=False, pull=False):
     out_dir.mkdir(parents=True, exist_ok=True)
     missing = [p for p in people.values() if not p.has_photo]
     have = [p for p in people.values() if p.has_photo]
@@ -560,6 +638,8 @@ def build_report(people, objects, cfg, out_dir: Path, include_living=False, do_s
     for p in sorted(searchable, key=lambda x: x.clean_name.lower()):
         candidates = search_api(p, cfg, cache_path=out_dir / "search_cache.json") if do_search else []
         candidates = ai_score(p, candidates, cfg) if candidates else candidates
+        if pull and candidates:
+            candidates = download_candidates(p, candidates, out_dir)
         cand_html = ""
         for c in candidates:
             img = (f'<img src="{html.escape(c["image_url"])}" alt="" '
@@ -567,9 +647,10 @@ def build_report(people, objects, cfg, out_dir: Path, include_living=False, do_s
             score = (f'<div><b>AI match estimate: {c["ai_score"]}/100</b> — {html.escape(str(c.get("ai_reason","")))}</div>'
                      if c.get("ai_score") is not None else "")
             link = c.get("source_page") or c.get("url")
+            pulled = f'<div><b>Photo pulled to this computer:</b> {html.escape(c["local_file"])}</div>' if c.get("local_file") else ""
             cand_html += (f'<div style="margin:10px 0;padding:10px;border:1px solid #ccc">{img}'
                           f'<div><a href="{html.escape(link)}" target="_blank">{html.escape(c.get("title") or link)}</a></div>'
-                          f'<div>{html.escape(c.get("snippet","")[:300])}</div>{score}</div>')
+                          f'<div>{html.escape(c.get("snippet","")[:300])}</div>{score}{pulled}</div>')
         links = " &nbsp;|&nbsp; ".join(
             f'<a href="{html.escape(u)}" target="_blank">{html.escape(label)}</a>'
             for label, u in search_links(p))
@@ -807,19 +888,137 @@ def run_gui_simple():
     cfg = load_config()
     root = tk.Tk()
     root.title("Find Family Photos")
-    root.geometry("720x430")
-    big = ("Helvetica", 17)
-    bigb = ("Helvetica", 19, "bold")
+    root.geometry("760x880")
+    big = ("Helvetica", 16)
+    bigb = ("Helvetica", 18, "bold")
+    out_dir = Path(__file__).with_name("output")
+    out_dir.mkdir(exist_ok=True)
+    has_key = bool(cfg.get("search_api_key") or cfg.get("search_api_keys"))
 
-    tk.Label(root, text="Find Family Photos", font=("Helvetica", 24, "bold")).pack(pady=14)
+    tk.Label(root, text="Find Family Photos", font=("Helvetica", 24, "bold")).pack(pady=10)
     tk.Label(root, text="Type a person's name — just the name is enough.",
              font=big).pack()
     text_var = tk.StringVar()
     entry = tk.Entry(root, textvariable=text_var, font=("Helvetica", 18), width=44)
-    entry.pack(pady=10)
+    entry.pack(pady=8)
     entry.focus_set()
     status = tk.StringVar(value="")
-    out_dir = Path(__file__).with_name("output")
+    info = tk.StringVar(value="")
+    img_label = tk.Label(root)
+    img_label.pack(pady=6)
+    tk.Label(root, textvariable=info, font=big, wraplength=700, justify="center").pack(pady=4)
+
+    S = {"queue": [], "pi": 0, "ci": 0, "cands": [], "img": None, "prepared": set()}
+
+    def person_key(p):
+        return p.xref if p.xref != "ASK" else p.clean_name
+
+    def visible_candidates(p):
+        dec = load_decisions(out_dir).get(person_key(p), {})
+        rejected = set(dec.get("no", []))
+        return [c for c in S["cands"]
+                if (c.get("local_file") or c.get("url")) not in rejected and c.get("local_file")]
+
+    def show_photo(path):
+        S["img"] = None
+        img_label.config(image="", text="")
+        if not path:
+            return
+        try:
+            from PIL import Image, ImageTk
+            im = Image.open(path)
+            im.thumbnail((430, 430))
+            S["img"] = ImageTk.PhotoImage(im)
+            img_label.config(image=S["img"])
+            return
+        except Exception:
+            pass
+        try:  # PNG/GIF work in plain Tkinter
+            S["img"] = tk.PhotoImage(file=path)
+            img_label.config(image=S["img"])
+            return
+        except Exception:
+            img_label.config(text="(Photo saved — use “Open the page it came from” to view it)")
+
+    def prepare_person():
+        """Search + pull photos for the current person, once."""
+        p = S["queue"][S["pi"]]
+        if S["pi"] in S["prepared"]:
+            return
+        S["prepared"].add(S["pi"])
+        status.set(f"Looking for photos of {p.clean_name}…")
+        root.update_idletasks()
+        cands = []
+        if has_key:
+            cands = search_api(p, cfg, cache_path=out_dir / "search_cache.json")
+            cands = ai_score(p, cands, cfg)
+            cands = download_candidates(p, cands, out_dir)
+        S["cands"] = cands
+        S["ci"] = 0
+
+    def show_current():
+        if S["pi"] >= len(S["queue"]):
+            info.set("That's everyone. Anyone you said “That's them” to is saved\n"
+                     "in the chosen folder, ready for whoever helps you.")
+            status.set("All done for now. You can close this window.")
+            show_photo(None)
+            return
+        p = S["queue"][S["pi"]]
+        dec = load_decisions(out_dir).get(person_key(p), {})
+        if dec.get("yes"):
+            S["pi"] += 1
+            return show_current()
+        prepare_person()
+        vis = visible_candidates(p)
+        life = " — ".join(x for x in [p.birth_date, p.death_date] if x)
+        if S["ci"] >= len(vis):
+            info.set(f"{p.clean_name}{(' (' + life + ')') if life else ''}\n"
+                     f"No photos pulled for this person. Press Next Person to move on.")
+            show_photo(None)
+            status.set("Tip: photos can only be pulled automatically when a search key "
+                       "is set up in the helper version." if not has_key else "")
+            return
+        c = vis[S["ci"]]
+        score = f"\nAI match estimate: {c['ai_score']}/100 — {c.get('ai_reason','')}" if c.get("ai_score") is not None else ""
+        info.set(f"{p.clean_name}{(' (' + life + ')') if life else ''}\n"
+                 f"Photo {S['ci'] + 1} of {len(vis)}: {c.get('title') or 'Photo'}{score}")
+        show_photo(c.get("local_file"))
+        status.set("Is this them? Take your time — nothing is added unless you say so.")
+
+    def thats_them():
+        p = S["queue"][S["pi"]]
+        vis = visible_candidates(p)
+        if S["ci"] < len(vis):
+            saved = save_decision(out_dir, person_key(p), vis[S["ci"]], "yes")
+            status.set(f"Saved as {p.clean_name}'s photo.")
+        S["pi"] += 1
+        show_current()
+
+    def not_them():
+        p = S["queue"][S["pi"]]
+        vis = visible_candidates(p)
+        if S["ci"] < len(vis):
+            save_decision(out_dir, person_key(p), vis[S["ci"]], "no")
+        S["ci"] += 1
+        show_current()
+
+    def next_person():
+        S["pi"] += 1
+        show_current()
+
+    def open_source():
+        p = S["queue"][S["pi"]]
+        vis = visible_candidates(p)
+        if S["ci"] < len(vis):
+            webbrowser.open(vis[S["ci"]].get("source_page") or vis[S["ci"]].get("url") or "")
+
+    btns = tk.Frame(root)
+    btns.pack(pady=8)
+    tk.Button(btns, text="That's them", font=("Helvetica", 19, "bold"), command=thats_them).grid(row=0, column=0, padx=8, ipadx=10, ipady=6)
+    tk.Button(btns, text="Not them", font=bigb, command=not_them).grid(row=0, column=1, padx=8, ipadx=10, ipady=6)
+    tk.Button(btns, text="Next person", font=bigb, command=next_person).grid(row=0, column=2, padx=8, ipadx=10, ipady=6)
+    tk.Button(root, text="Open the page this photo came from", font=("Helvetica", 12),
+              command=open_source).pack(pady=2)
 
     def find():
         text = text_var.get().strip()
@@ -827,25 +1026,24 @@ def run_gui_simple():
             status.set("Type a name in the box above, then press Find Photos.")
             return
         try:
+            S["prepared"] = set(); S["pi"] = 0; S["ci"] = 0
             if text.lower().endswith(".ged") and Path(text).exists():
-                people, objects = parse_gedcom(text)
-                summary = build_report(people, objects, cfg, out_dir,
-                                       do_search=bool(cfg.get("search_api_key")))
-                status.set(f"Found {summary['total']} people. "
-                           f"{summary['missing']} have no photo yet. Opening the list…")
-                webbrowser.open(Path(summary["report"]).as_uri())
+                people, _objects = parse_gedcom(text)
+                S["queue"] = [p for p in people.values() if not p.has_photo and not p.likely_living]
+                status.set(f"Found {len(people)} people. {len(S['queue'])} have no photo yet. "
+                           "We'll go one at a time.")
             else:
-                summary = build_simple_report(text, cfg, out_dir,
-                                              do_search=bool(cfg.get("search_api_key")))
-                if summary.get("needs"):
+                p, _extra, needs = parse_free_input(text)
+                if needs:
                     status.set("Just type the person's first and last name in the box.")
                     return
-                status.set(f"Here is what I found for {summary['name']}. Opening it…")
-                webbrowser.open(Path(summary["report"]).as_uri())
+                S["queue"] = [p]
+            show_current()
         except Exception as e:
             status.set(f"Something went wrong. Show this to whoever helps you: {e}")
 
-    tk.Button(root, text="Find Photos", font=bigb, command=find).pack(pady=8, ipadx=16, ipady=8)
+    tk.Button(root, text="Find Photos", font=("Helvetica", 19, "bold"),
+              command=find).pack(pady=8, ipadx=16, ipady=8)
     root.bind("<Return>", lambda _e: find())
 
     def pick_file():
@@ -857,7 +1055,7 @@ def run_gui_simple():
 
     tk.Button(root, text="or choose a family tree file", font=("Helvetica", 13),
               command=pick_file).pack(pady=4)
-    tk.Label(root, textvariable=status, font=big, wraplength=660).pack(pady=10)
+    tk.Label(root, textvariable=status, font=big, wraplength=700).pack(pady=8)
     root.mainloop()
 
 
@@ -873,6 +1071,8 @@ def main(argv=None):
     ap.add_argument("--include-living", action="store_true",
                     help="Also search for people with no death record born in the last 100 years")
     ap.add_argument("--search", action="store_true", help="Use the configured search API")
+    ap.add_argument("--pull", action="store_true",
+                    help="Also download the candidate photos into output/found/<person>/ (needs --search or a configured key)")
     ap.add_argument("--ask", metavar="TEXT",
                     help="Simple search from whatever you type, e.g. --ask \"John Miller Springfield 1904\". "
                          "A first + last name is the only thing required.")
@@ -884,7 +1084,8 @@ def main(argv=None):
     if args.ask:
         cfg = load_config()
         summary = build_simple_report(args.ask, cfg, Path(args.out),
-                                      do_search=bool(cfg.get("search_api_key")))
+                                      do_search=bool(cfg.get("search_api_key") or cfg.get("search_api_keys")),
+                                      pull=args.pull)
         print(json.dumps(summary, indent=2))
         return 0
 
@@ -901,7 +1102,8 @@ def main(argv=None):
         cfg = load_config()
         people, objects = parse_gedcom(args.ged)
         summary = build_report(people, objects, cfg, Path(args.out),
-                               include_living=args.include_living, do_search=args.search)
+                               include_living=args.include_living,
+                               do_search=args.search or args.pull, pull=args.pull)
         print(json.dumps(summary, indent=2))
         return 0
 

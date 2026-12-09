@@ -8,8 +8,11 @@ language. Runs on Mac and Windows.
 
 - **To run it from this source code: Python 3.10 or newer**
   (developed and tested on Python 3.12; free from
-  https://www.python.org/downloads/). Nothing else — no pip packages,
-  the program only uses Python's built-in libraries.
+  https://www.python.org/downloads/). The core program only uses
+  Python's built-in libraries. One optional extra: Pillow
+  (`pip install pillow`) lets the simple window display JPEG photos
+  in-app; the standalone builds bundle it, and without it the window
+  still pulls and saves photos, it just can't preview every format.
 - **To run a packaged app: nothing at all.** The standalone apps built
   with the PyInstaller scripts in this repo have Python built in
   (see PACKAGING.md). That's the version to hand to someone who
@@ -39,10 +42,16 @@ Double-click `launch_mac.command`, then:
    More Windows detail, including building a no-Python .exe:
    see WINDOWS.md.
 
-Either way, a report opens in the browser: everyone missing a photo,
-with one-click search links (Find a Grave, BillionGraves, FamilySearch,
-image search, obituaries, Internet Archive), plus a
-`missing_photos.csv` checklist in the output folder.
+In the simple version, the photos come to you: with a search key set
+up, the app **pulls candidate photos down itself** and shows them in
+the window one at a time, with **That's them / Not them** buttons.
+"That's them" saves that photo into the `chosen` folder; "Not them"
+is remembered and never shown again. No browser saving step, no
+checklist to fill in by hand. (The helper version also produces a
+browser report with one-click search links — Find a Grave,
+BillionGraves, FamilySearch, image search, obituaries, Internet
+Archive — plus a `missing_photos.csv` checklist, and its `--pull`
+option downloads candidates into `found/<person>/` folders.)
 
 People who may still be living are skipped unless you tick the box
 (only do that with their permission).
