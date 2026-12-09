@@ -847,7 +847,7 @@ def run_gui():
     def open_settings():
         win = tk.Toplevel(root)
         win.title("Settings — API keys")
-        win.geometry("620x640")
+        win.geometry("620x860")
         f = ("Helvetica", 13)
         fb = ("Helvetica", 13, "bold")
         tk.Label(win, text="Settings", font=("Helvetica", 18, "bold")).pack(pady=10)
@@ -879,6 +879,19 @@ def run_gui():
 
         tk.Label(win, text="AI service (optional — scores how likely a photo is the right person)",
                  font=fb, wraplength=580).pack(anchor="w", padx=16, pady=(14, 0))
+        AI_PRESETS = {
+            "Groq — free, recommended (fast, no card)": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
+            "Google Gemini — free (no card; prompts may train Google models)": ("https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-3.5-flash-lite"),
+            "OpenRouter — free models (small daily limit)": ("https://openrouter.ai/api/v1", ""),
+            "Custom — I'll type the address and model": ("", ""),
+        }
+        preset_now = next((k for k, (b, _m) in AI_PRESETS.items()
+                           if b and b == cfg.get("ai_base_url", "")), "Custom — I'll type the address and model")
+        preset_var = tk.StringVar(value=preset_now)
+        tk.Label(win, text="Pick a service and it fills the address and model for you:",
+                 font=f).pack(anchor="w", padx=16, pady=(8, 0))
+        tk.OptionMenu(win, preset_var, *AI_PRESETS.keys(),
+                      command=lambda _v: apply_preset()).pack(fill="x", padx=16)
         ai_vars = {}
         for label, key in (("AI address (e.g. https://api.openai.com/v1)", "ai_base_url"),
                            ("AI API key", "ai_api_key"),
@@ -888,6 +901,13 @@ def run_gui():
             tk.Entry(win, textvariable=v, font=f,
                      show="*" if key == "ai_api_key" else "").pack(fill="x", padx=16)
             ai_vars[key] = v
+
+        def apply_preset(*_a):
+            base, model = AI_PRESETS[preset_var.get()]
+            if base:
+                ai_vars["ai_base_url"].set(base)
+            if model:
+                ai_vars["ai_model"].set(model)
 
         def save():
             new_keys = {k: v.get().strip() for k, v in key_vars.items() if v.get().strip()}
@@ -903,7 +923,7 @@ def run_gui():
             win.destroy()
 
         tk.Button(win, text="Save settings", font=("Helvetica", 15, "bold"),
-                  command=save).pack(pady=16, ipadx=12, ipady=6)
+                  command=save).pack(pady=10, ipadx=12, ipady=6)
         tk.Button(win, text="Cancel", font=f, command=win.destroy).pack()
 
     tk.Button(root, text="Settings (API keys)", font=bigb,
@@ -1044,6 +1064,8 @@ def run_gui_simple():
         status.set("Is this them? Take your time — nothing is added unless you say so.")
 
     def thats_them():
+        if S["pi"] >= len(S["queue"]):
+            return
         p = S["queue"][S["pi"]]
         vis = visible_candidates(p)
         if S["ci"] < len(vis):
@@ -1053,6 +1075,8 @@ def run_gui_simple():
         show_current()
 
     def not_them():
+        if S["pi"] >= len(S["queue"]):
+            return
         p = S["queue"][S["pi"]]
         vis = visible_candidates(p)
         if S["ci"] < len(vis):
@@ -1061,10 +1085,14 @@ def run_gui_simple():
         show_current()
 
     def next_person():
+        if S["pi"] >= len(S["queue"]):
+            return
         S["pi"] += 1
         show_current()
 
     def open_source():
+        if S["pi"] >= len(S["queue"]):
+            return
         p = S["queue"][S["pi"]]
         vis = visible_candidates(p)
         if S["ci"] < len(vis):
