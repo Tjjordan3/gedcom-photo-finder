@@ -12,12 +12,12 @@ cd "$(dirname "$0")"
 set -e
 if [ ! -x .venv-build/bin/pyinstaller ]; then
   python3 -m venv .venv-build
-  .venv-build/bin/pip install --upgrade pyinstaller pillow
+  .venv-build/bin/pip install --upgrade pyinstaller pillow customtkinter
 fi
-.venv-build/bin/pyinstaller --noconfirm --windowed --name "Find Family Photos" \
+.venv-build/bin/pyinstaller --noconfirm --windowed --collect-all customtkinter --name "Find Family Photos" \
   --distpath dist-linux --workpath build/linux-simple --specpath build \
   app_simple.py
-.venv-build/bin/pyinstaller --noconfirm --windowed --name "GEDCOM Photo Finder" \
+.venv-build/bin/pyinstaller --noconfirm --windowed --collect-all customtkinter --name "GEDCOM Photo Finder" \
   --distpath dist-linux --workpath build/linux-helper --specpath build \
   gedcom_photo_finder.py
 echo

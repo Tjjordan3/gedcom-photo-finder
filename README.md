@@ -9,10 +9,12 @@ language. Runs on Mac and Windows.
 - **To run it from this source code: Python 3.10 or newer**
   (developed and tested on Python 3.12; free from
   https://www.python.org/downloads/). The core program only uses
-  Python's built-in libraries. One optional extra: Pillow
-  (`pip install pillow`) lets the simple window display JPEG photos
-  in-app; the standalone builds bundle it, and without it the window
-  still pulls and saves photos, it just can't preview every format.
+  Python's built-in libraries. Two optional extras for the windows:
+  Pillow (`pip install pillow`) lets the simple window display JPEG
+  photos in-app, and CustomTkinter (`pip install customtkinter`)
+  gives the modern rounded look. The standalone builds bundle both.
+  Without them everything still works — the windows just use the
+  classic look and can't preview every photo format.
 - **To run a packaged app: nothing at all.** The standalone apps built
   with the PyInstaller scripts in this repo have Python built in
   (see PACKAGING.md). That's the version to hand to someone who

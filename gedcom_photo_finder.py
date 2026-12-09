@@ -842,6 +842,12 @@ def _btn(parent, text, font, command, primary=False):
                      relief="flat", borderwidth=0, highlightthickness=0, cursor="hand2")
 
 def run_gui():
+    try:
+        import customtkinter  # noqa: F401
+    except ImportError:
+        pass
+    else:
+        return run_gui_ctk()
     import tkinter as tk
     from tkinter import filedialog, messagebox
     import webbrowser
@@ -1026,6 +1032,12 @@ def run_gui():
 # --------------------------------------------------------------------------
 
 def run_gui_simple():
+    try:
+        import customtkinter  # noqa: F401
+    except ImportError:
+        pass
+    else:
+        return run_gui_simple_ctk()
     import tkinter as tk
     from tkinter import filedialog
     import webbrowser
@@ -1221,6 +1233,416 @@ def run_gui_simple():
     _btn(root, "or choose a family tree file", ("Helvetica", 13), pick_file).pack(pady=4, ipadx=8, ipady=3)
     tk.Label(root, textvariable=status, font=big, wraplength=700,
              bg=UI_BG, fg=UI_MUTED).pack(pady=8)
+    root.mainloop()
+
+
+
+# --------------------------------------------------------------------------
+# MODERN windows (CustomTkinter): rounded corners, soft shadows of color.
+# Used automatically when the customtkinter package is available (it is
+# bundled in the standalone builds). If it is missing, the classic
+# windows above are used instead — same features, older look.
+# --------------------------------------------------------------------------
+
+def _ctk_font(ctk, size, bold=False):
+    return ctk.CTkFont(family="Helvetica", size=size, weight="bold" if bold else "normal")
+
+
+def run_gui_simple_ctk():
+    import customtkinter as ctk
+    from tkinter import filedialog
+    import webbrowser
+    from PIL import Image
+
+    ctk.set_appearance_mode("light")
+    cfg = load_config()
+    root = ctk.CTk()
+    root.title("Find Family Photos")
+    root.geometry("780x960")
+    root.configure(fg_color=UI_BG)
+    out_dir = Path(__file__).with_name("output")
+    out_dir.mkdir(exist_ok=True)
+    has_key = bool(cfg.get("search_api_key") or cfg.get("search_api_keys"))
+
+    ctk.CTkLabel(root, text="Find Family Photos", font=_ctk_font(ctk, 28, True),
+                 text_color=UI_INK).pack(pady=(18, 2))
+    ctk.CTkLabel(root, text="Type a person's name — just the name is enough.",
+                 font=_ctk_font(ctk, 16), text_color=UI_MUTED).pack()
+    text_var = ctk.StringVar()
+    entry = ctk.CTkEntry(root, textvariable=text_var, font=_ctk_font(ctk, 18),
+                         width=560, height=46, corner_radius=12, border_width=2,
+                         border_color="#cfc8b8", fg_color=UI_CARD, text_color=UI_INK)
+    entry.pack(pady=12)
+    entry.focus_set()
+    status = ctk.StringVar(value="")
+    info = ctk.StringVar(value="")
+    card = ctk.CTkFrame(root, fg_color=UI_CARD, corner_radius=18, border_width=1,
+                        border_color="#ddd5c2")
+    card.pack(pady=8, padx=26, fill="x")
+    img_label = ctk.CTkLabel(card, text="")
+    img_label.pack(pady=12)
+    ctk.CTkLabel(card, textvariable=info, font=_ctk_font(ctk, 16), wraplength=680,
+                 justify="center", text_color=UI_INK).pack(pady=(0, 12))
+
+    S = {"queue": [], "pi": 0, "ci": 0, "cands": [], "img": None, "prepared": set()}
+
+    def person_key(p):
+        return p.xref if p.xref != "ASK" else p.clean_name
+
+    def visible_candidates(p):
+        dec = load_decisions(out_dir).get(person_key(p), {})
+        rejected = set(dec.get("no", []))
+        return [c for c in S["cands"]
+                if (c.get("local_file") or c.get("url")) not in rejected and c.get("local_file")]
+
+    def show_photo(path):
+        S["img"] = None
+        img_label.configure(image=None, text="")
+        if not path:
+            return
+        try:
+            im = Image.open(path)
+            w, h = im.size
+            scale = min(400 / w, 400 / h, 1.0)
+            size = (max(1, int(w * scale)), max(1, int(h * scale)))
+            S["img"] = ctk.CTkImage(light_image=im, size=size)
+            img_label.configure(image=S["img"])
+        except Exception:
+            img_label.configure(text="(Photo saved — use “Open the page it came from” to view it)")
+
+    def prepare_person():
+        p = S["queue"][S["pi"]]
+        if S["pi"] in S["prepared"]:
+            return
+        S["prepared"].add(S["pi"])
+        status.set(f"Looking for photos of {p.clean_name}…")
+        root.update_idletasks()
+        cands = []
+        if has_key:
+            cands = search_api(p, cfg, cache_path=out_dir / "search_cache.json")
+            cands = ai_score(p, cands, cfg)
+            cands = download_candidates(p, cands, out_dir)
+        S["cands"] = cands
+        S["ci"] = 0
+
+    def show_current():
+        if S["pi"] >= len(S["queue"]):
+            info.set("That's everyone. Anyone you said “That's them” to is saved\n"
+                     "in the chosen folder, ready for whoever helps you.")
+            status.set("All done for now. You can close this window.")
+            show_photo(None)
+            return
+        p = S["queue"][S["pi"]]
+        dec = load_decisions(out_dir).get(person_key(p), {})
+        if dec.get("yes"):
+            S["pi"] += 1
+            return show_current()
+        prepare_person()
+        vis = visible_candidates(p)
+        life = " — ".join(x for x in [p.birth_date, p.death_date] if x)
+        if S["ci"] >= len(vis):
+            blocked = sum(1 for c in S["cands"] if c.get("pull_blocked"))
+            note = (f"Photos were found, but {blocked} of them sit on sites that are not "
+                    f"openly licensed, so they were not pulled. The helper report links "
+                    f"to them at the source." if blocked else
+                    "No photos pulled for this person. Press Next Person to move on.")
+            info.set(f"{p.clean_name}{(' (' + life + ')') if life else ''}\n" + note)
+            show_photo(None)
+            status.set("Tip: photos can only be pulled automatically when a search key "
+                       "is set up in the helper version." if not has_key else "")
+            return
+        c = vis[S["ci"]]
+        score = f"\nAI match estimate: {c['ai_score']}/100 — {c.get('ai_reason','')}" if c.get("ai_score") is not None else ""
+        info.set(f"{p.clean_name}{(' (' + life + ')') if life else ''}\n"
+                 f"Photo {S['ci'] + 1} of {len(vis)}: {c.get('title') or 'Photo'}{score}")
+        show_photo(c.get("local_file"))
+        status.set("Is this them? Take your time — nothing is added unless you say so.")
+
+    def thats_them():
+        if S["pi"] >= len(S["queue"]):
+            return
+        p = S["queue"][S["pi"]]
+        vis = visible_candidates(p)
+        if S["ci"] < len(vis):
+            save_decision(out_dir, person_key(p), vis[S["ci"]], "yes")
+            status.set(f"Saved as {p.clean_name}'s photo.")
+        S["pi"] += 1
+        show_current()
+
+    def not_them():
+        if S["pi"] >= len(S["queue"]):
+            return
+        p = S["queue"][S["pi"]]
+        vis = visible_candidates(p)
+        if S["ci"] < len(vis):
+            save_decision(out_dir, person_key(p), vis[S["ci"]], "no")
+        S["ci"] += 1
+        show_current()
+
+    def next_person():
+        if S["pi"] >= len(S["queue"]):
+            return
+        S["pi"] += 1
+        show_current()
+
+    def open_source():
+        if S["pi"] >= len(S["queue"]):
+            return
+        p = S["queue"][S["pi"]]
+        vis = visible_candidates(p)
+        if S["ci"] < len(vis):
+            webbrowser.open(vis[S["ci"]].get("source_page") or vis[S["ci"]].get("url") or "")
+
+    def _mkbtn(parent, text, size, command, primary=False):
+        return ctk.CTkButton(parent, text=text, font=_ctk_font(ctk, size, True), command=command,
+                             corner_radius=12, height=48,
+                             fg_color=UI_ACCENT if primary else UI_BTN,
+                             hover_color=UI_ACCENT_DARK if primary else "#ddd5c2",
+                             text_color="white" if primary else UI_INK)
+
+    btns = ctk.CTkFrame(root, fg_color="transparent")
+    btns.pack(pady=8)
+    _mkbtn(btns, "That's them", 19, thats_them, primary=True).grid(row=0, column=0, padx=8)
+    _mkbtn(btns, "Not them", 18, not_them).grid(row=0, column=1, padx=8)
+    _mkbtn(btns, "Next person", 18, next_person).grid(row=0, column=2, padx=8)
+    ctk.CTkButton(root, text="Open the page this photo came from", font=_ctk_font(ctk, 12),
+                  command=open_source, fg_color="transparent", hover_color=UI_BTN,
+                  text_color=UI_MUTED, height=28).pack(pady=2)
+
+    def find():
+        text = text_var.get().strip()
+        if not text:
+            status.set("Type a name in the box above, then press Find Photos.")
+            return
+        try:
+            S["prepared"] = set(); S["pi"] = 0; S["ci"] = 0
+            if text.lower().endswith(".ged") and Path(text).exists():
+                people, _objects = parse_gedcom(text)
+                S["queue"] = [p for p in people.values() if not p.has_photo and not p.likely_living]
+                status.set(f"Found {len(people)} people. {len(S['queue'])} have no photo yet. "
+                           "We'll go one at a time.")
+            else:
+                p, _extra, needs = parse_free_input(text)
+                if needs:
+                    status.set("Just type the person's first and last name in the box.")
+                    return
+                S["queue"] = [p]
+            show_current()
+        except Exception as e:
+            status.set(f"Something went wrong. Show this to whoever helps you: {e}")
+
+    _mkbtn(root, "Find Photos", 19, find, primary=True).pack(pady=8)
+    root.bind("<Return>", lambda _e: find())
+
+    def pick_file():
+        f = filedialog.askopenfilename(title="Choose your family tree file",
+                                       filetypes=[("GEDCOM files", "*.ged"), ("All files", "*.*")])
+        if f:
+            text_var.set(f)
+            find()
+
+    _mkbtn(root, "or choose a family tree file", 13, pick_file).pack(pady=4)
+    ctk.CTkLabel(root, textvariable=status, font=_ctk_font(ctk, 16), wraplength=700,
+                 text_color=UI_MUTED).pack(pady=8)
+    root.mainloop()
+
+
+def run_gui_ctk():
+    import customtkinter as ctk
+    from tkinter import filedialog, messagebox
+    import webbrowser
+
+    ctk.set_appearance_mode("light")
+    cfg = load_config()
+    root = ctk.CTk()
+    root.title(APP_NAME)
+    root.geometry("780x680")
+    root.configure(fg_color=UI_BG)
+    big = _ctk_font(ctk, 15)
+    bigb = _ctk_font(ctk, 15, True)
+
+    def _mkbtn(parent, text, font, command, primary=False, height=44):
+        return ctk.CTkButton(parent, text=text, font=font, command=command,
+                             corner_radius=12, height=height,
+                             fg_color=UI_ACCENT if primary else UI_BTN,
+                             hover_color=UI_ACCENT_DARK if primary else "#ddd5c2",
+                             text_color="white" if primary else UI_INK)
+
+    ctk.CTkLabel(root, text=APP_NAME, font=_ctk_font(ctk, 24, True),
+                 text_color=UI_INK).pack(pady=12)
+    ctk.CTkLabel(root, text="Find which people in your family tree have no photo,\n"
+                            "then search for them one at a time.", font=big,
+                 text_color=UI_MUTED).pack()
+
+    state = {"ged": ctk.StringVar(value=""),
+             "status": ctk.StringVar(value="Step 1: choose your family tree (.ged) file.")}
+
+    def choose():
+        f = filedialog.askopenfilename(title="Choose your family tree file",
+                                       filetypes=[("GEDCOM files", "*.ged"), ("All files", "*.*")])
+        if f:
+            state["ged"].set(f)
+            state["status"].set("Step 2: press the big button below.")
+
+    ctk.CTkLabel(root, text="Or just type a name — and anything else you happen to know:",
+                 font=bigb, text_color=UI_INK).pack(pady=(8, 2))
+    ask_var = ctk.StringVar()
+    ctk.CTkEntry(root, textvariable=ask_var, font=_ctk_font(ctk, 16), width=560, height=42,
+                 corner_radius=12, border_width=2, border_color="#cfc8b8",
+                 fg_color=UI_CARD, text_color=UI_INK).pack(pady=2)
+    ctk.CTkLabel(root, text="Example:  John Miller, Springfield, born 1904",
+                 font=_ctk_font(ctk, 12), text_color=UI_MUTED).pack()
+
+    def ask():
+        summary = build_simple_report(ask_var.get(), cfg, Path(__file__).with_name("output"),
+                                      do_search=bool(cfg.get("search_api_key") or cfg.get("search_api_keys")),
+                                      pull=True)
+        if summary.get("needs"):
+            state["status"].set(summary["message"])
+            return
+        state["status"].set(f"Searching for {summary['name']} with what you gave me. Opening results…")
+        webbrowser.open(Path(summary["report"]).as_uri())
+
+    _mkbtn(root, "Search with just that", bigb, ask, primary=True).pack(pady=8)
+    ctk.CTkLabel(root, text="— or use a whole family tree file —", font=big,
+                 text_color=UI_MUTED).pack(pady=4)
+    _mkbtn(root, "1.  Choose family tree file (.ged)", bigb, choose).pack(pady=10)
+    ctk.CTkLabel(root, textvariable=state["ged"], font=_ctk_font(ctk, 11),
+                 wraplength=700, text_color=UI_MUTED).pack()
+    include_living = ctk.BooleanVar(value=False)
+    ctk.CTkCheckBox(root, text="Also search for people who may still be living (only with their permission)",
+                    variable=include_living, font=big, text_color=UI_INK,
+                    fg_color=UI_ACCENT, hover_color=UI_ACCENT_DARK,
+                    corner_radius=6).pack(pady=6)
+
+    PROVIDER_CHOICES = {
+        "Serper (free to start, best for photos)": "serper",
+        "Tavily (free every month)": "tavily",
+        "Serper first, then Tavily if it runs out": "serper,tavily",
+        "Brave (paid, card required)": "brave",
+    }
+
+    def open_settings():
+        win = ctk.CTkToplevel(root)
+        win.title("Settings — API keys")
+        win.geometry("640x930")
+        win.configure(fg_color=UI_BG)
+        f = _ctk_font(ctk, 13)
+        fb = _ctk_font(ctk, 13, True)
+        ctk.CTkLabel(win, text="Settings", font=_ctk_font(ctk, 20, True),
+                     text_color=UI_INK).pack(pady=10)
+        ctk.CTkLabel(win, text="You only do this once. Leave a key blank if you\n"
+                               "don't have one — the program still works with search links.",
+                     font=f, text_color=UI_MUTED).pack()
+
+        keys_now = cfg.get("search_api_keys") or {}
+        if cfg.get("search_api_key") and cfg.get("search_provider"):
+            keys_now.setdefault(cfg["search_provider"].split(",")[0], cfg["search_api_key"])
+
+        ctk.CTkLabel(win, text="Search service", font=fb, text_color=UI_INK).pack(
+            anchor="w", padx=16, pady=(12, 2))
+        current = cfg.get("search_provider", "serper")
+        label_now = next((k for k, v in PROVIDER_CHOICES.items() if v == current),
+                         "Serper (free to start, best for photos)")
+        prov_var = ctk.StringVar(value=label_now)
+        ctk.CTkOptionMenu(win, variable=prov_var, values=list(PROVIDER_CHOICES.keys()),
+                          font=f, corner_radius=10, fg_color=UI_BTN, text_color=UI_INK,
+                          button_color="#ddd5c2", button_hover_color="#cfc8b8").pack(fill="x", padx=16)
+
+        key_vars = {}
+        for label, pname, hint in (
+                ("Serper API key", "serper", "Free: 2,500 searches at serper.dev, no card"),
+                ("Tavily API key", "tavily", "Free: 1,000 searches a month at tavily.com, no card"),
+                ("Brave API key", "brave", "Paid service at brave.com/search/api, card required")):
+            ctk.CTkLabel(win, text=label, font=fb, text_color=UI_INK).pack(
+                anchor="w", padx=16, pady=(10, 2))
+            v = ctk.StringVar(value=keys_now.get(pname, ""))
+            ctk.CTkEntry(win, textvariable=v, font=f, show="*", corner_radius=10,
+                         border_width=1, border_color="#cfc8b8", fg_color=UI_CARD,
+                         text_color=UI_INK, height=36).pack(fill="x", padx=16)
+            ctk.CTkLabel(win, text=hint, font=_ctk_font(ctk, 11),
+                         text_color=UI_MUTED).pack(anchor="w", padx=16)
+            key_vars[pname] = v
+
+        ctk.CTkLabel(win, text="AI service (optional — scores how likely a photo is the right person)",
+                     font=fb, text_color=UI_INK, wraplength=580).pack(
+            anchor="w", padx=16, pady=(14, 2))
+        AI_PRESETS = {
+            "Groq — free, recommended (fast, no card)": ("https://api.groq.com/openai/v1", "openai/gpt-oss-120b"),
+            "Google Gemini — free (no card; prompts may train Google models)": ("https://generativelanguage.googleapis.com/v1beta/openai/", "gemini-3.5-flash-lite"),
+            "OpenRouter — free models (small daily limit)": ("https://openrouter.ai/api/v1", ""),
+            "Custom — I'll type the address and model": ("", ""),
+        }
+        preset_now = next((k for k, (b, _m) in AI_PRESETS.items()
+                           if b and b == cfg.get("ai_base_url", "")),
+                          "Custom — I'll type the address and model")
+        preset_var = ctk.StringVar(value=preset_now)
+        ai_vars = {}
+        for label, key in (("AI address (e.g. https://api.openai.com/v1)", "ai_base_url"),
+                           ("AI API key", "ai_api_key"),
+                           ("AI model name", "ai_model")):
+            ctk.CTkLabel(win, text=label, font=f, text_color=UI_INK).pack(
+                anchor="w", padx=16, pady=(6, 2))
+            v = ctk.StringVar(value=cfg.get(key, ""))
+            ctk.CTkEntry(win, textvariable=v, font=f, corner_radius=10, border_width=1,
+                         border_color="#cfc8b8", fg_color=UI_CARD, text_color=UI_INK,
+                         height=36, show="*" if key == "ai_api_key" else "").pack(fill="x", padx=16)
+            ai_vars[key] = v
+
+        def apply_preset(_value=None):
+            base, model = AI_PRESETS[preset_var.get()]
+            if base:
+                ai_vars["ai_base_url"].set(base)
+            if model:
+                ai_vars["ai_model"].set(model)
+
+        ctk.CTkLabel(win, text="Pick a service and it fills the address and model for you:",
+                     font=f, text_color=UI_INK).pack(anchor="w", padx=16, pady=(8, 2))
+        ctk.CTkOptionMenu(win, variable=preset_var, values=list(AI_PRESETS.keys()),
+                          command=apply_preset, font=f, corner_radius=10,
+                          fg_color=UI_BTN, text_color=UI_INK, button_color="#ddd5c2",
+                          button_hover_color="#cfc8b8").pack(fill="x", padx=16)
+
+        def save():
+            new_keys = {k: v.get().strip() for k, v in key_vars.items() if v.get().strip()}
+            provider = PROVIDER_CHOICES[prov_var.get()]
+            cfg.update({
+                "search_provider": provider,
+                "search_api_keys": new_keys,
+                "search_api_key": new_keys.get(provider.split(",")[0], ""),
+                **{k: v.get().strip() for k, v in ai_vars.items()},
+            })
+            save_config(cfg)
+            state["status"].set("Settings saved.")
+            win.destroy()
+
+        _mkbtn(win, "Save settings", _ctk_font(ctk, 15, True), save, primary=True).pack(pady=12)
+        _mkbtn(win, "Cancel", f, win.destroy, height=36).pack()
+
+    _mkbtn(root, "Settings (API keys)", bigb, open_settings).pack(pady=8)
+
+    def go():
+        if not state["ged"].get():
+            messagebox.showinfo(APP_NAME, "Please choose a .ged file first.")
+            return
+        try:
+            people, objects = parse_gedcom(state["ged"].get())
+            out_dir = Path(state["ged"].get()).with_name("photo-finder-output")
+            summary = build_report(people, objects, cfg, out_dir,
+                                   include_living=include_living.get(),
+                                   do_search=bool(cfg.get("search_api_key") or cfg.get("search_api_keys")),
+                                   pull=True)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Something went wrong:\n{e}")
+            return
+        state["status"].set(f"Done. {summary['total']} people: {summary['have']} have a photo, "
+                            f"{summary['missing']} do not. Opening your report…")
+        webbrowser.open(Path(summary["report"]).as_uri())
+
+    _mkbtn(root, "2.  Find people without photos", _ctk_font(ctk, 17, True), go,
+           primary=True, height=52).pack(pady=12)
+    ctk.CTkLabel(root, textvariable=state["status"], font=big, wraplength=700,
+                 text_color=UI_MUTED).pack(pady=6)
     root.mainloop()
 
 
