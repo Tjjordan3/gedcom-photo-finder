@@ -1,0 +1,916 @@
+#!/usr/bin/env python3
+"""
+GEDCOM Photo Finder
+-------------------
+A standalone, Mac-friendly tool for an older family historian.
+
+What it does
+  1. Opens a .ged file (GEDCOM 5.5 / 5.5.1, e.g. an Ancestry export).
+  2. Lists every person, and flags who already has a photo (an OBJE record)
+     and who does not.
+  3. For people *without* a photo, it builds careful searches using the
+     person's name + birth/death years + birth/death places, and (optionally)
+     runs them through an internet-search API.
+  4. Optionally, an external AI API scores each candidate result:
+     "how likely is this page/photo actually this person?" — based only on
+     the name, dates, places and relatives in the text. It does NOT do
+     facial recognition, and it never auto-attaches a photo.
+  5. Produces a large-print HTML report the user reviews by eye. The user
+     clicks a result, checks it is really the right person, saves the photo,
+     and only then attaches it (the --attach mode below can write a new
+     .ged with photos the user has already verified and saved).
+
+Privacy / safety rules built in
+  * People who look living (no death record, born within the last 100 years)
+    are EXCLUDED from searching by default. Tick "include living" only if
+    you know the family and have their permission.
+  * No automatic scraping and no automatic downloads. Search goes through
+    an official search API if you provide a key, otherwise the report just
+    contains one-click search links for public genealogy sites.
+  * A photo is never added to a tree by this program on a search result
+    alone. A human checks it first.
+
+No third-party packages: Python standard library only.
+
+Run on a Mac:
+  * Double-click  launch_mac.command   (opens the simple window), or
+  * Terminal:     python3 gedcom_photo_finder.py
+  * Terminal CLI: python3 gedcom_photo_finder.py --cli your_tree.ged --out output/
+
+API keys (optional, entered in the window or in config.json next to this file):
+  Search — one of (all free to start, no card):
+    - Serper.dev        (Google results incl. images; 2,500 free queries
+                         on signup — best for testing this program)
+        key from https://serper.dev
+    - Tavily            (1,000 free credits every month, no card)
+        key from https://tavily.com
+    - Brave Search API  (good image search, but NO free plan since
+                         Feb 2026: $5 per 1,000 requests with a $5 monthly
+                         credit and a card required — do not buy it just
+                         to test this program)
+        key from https://brave.com/search/api/
+  AI — any OpenAI-compatible endpoint:
+        base URL (e.g. https://api.openai.com/v1), API key, model name.
+        Used only to score text candidates. Leave blank to skip AI scoring.
+"""
+
+import argparse
+import csv
+import html
+import json
+import os
+import re
+import sys
+import urllib.parse
+import urllib.request
+import urllib.error
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+
+APP_NAME = "GEDCOM Photo Finder"
+CONFIG_PATH = Path(__file__).with_name("config.json")
+
+# --------------------------------------------------------------------------
+# Data model
+# --------------------------------------------------------------------------
+
+@dataclass
+class Person:
+    xref: str
+    name: str = ""
+    given: str = ""
+    surname: str = ""
+    sex: str = ""
+    birth_date: str = ""
+    birth_place: str = ""
+    death_date: str = ""
+    death_place: str = ""
+    has_death_record: bool = False
+    photo_refs: list = field(default_factory=list)   # @O..@ ids or inline FILE values
+    relatives: list = field(default_factory=list)   # names, filled in later if known
+
+    @property
+    def birth_year(self):
+        m = re.search(r"\b(1[5-9]\d\d|20\d\d)\b", self.birth_date or "")
+        return int(m.group(1)) if m else None
+
+    @property
+    def death_year(self):
+        m = re.search(r"\b(1[5-9]\d\d|20\d\d)\b", self.death_date or "")
+        return int(m.group(1)) if m else None
+
+    @property
+    def has_photo(self):
+        return bool(self.photo_refs)
+
+    @property
+    def likely_living(self):
+        if self.has_death_record:
+            return False
+        by = self.birth_year
+        if by is None:
+            return False  # no dates at all: treat as historical, but flag in report
+        return (date.today().year - by) < 100
+
+    @property
+    def clean_name(self):
+        # Ancestry exports sometimes append titles/suffixes to NAME; strip
+        # anything after a comma that looks like a military/title note is
+        # kept out of searches by using GIVN + SURN when available.
+        if self.given or self.surname:
+            return f"{self.given} {self.surname}".strip()
+        return re.sub(r"/[^/]*/", "", self.name).strip() or self.name
+
+
+# --------------------------------------------------------------------------
+# GEDCOM parsing (subset that matters here, tolerant of Ancestry quirks)
+# --------------------------------------------------------------------------
+
+LINE_RE = re.compile(r"^(\d+)\s+(?:@([^@]+)@\s+)?(\S+)(?:\s+(.*))?$")
+
+def parse_gedcom(path):
+    text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    lines = []
+    for raw in text.splitlines():
+        m = LINE_RE.match(raw.strip())
+        if m:
+            lines.append((int(m.group(1)), m.group(2), m.group(3), (m.group(4) or "").strip()))
+
+    people, objects = {}, {}
+    current = None        # current level-0 record dict
+    current_kind = None
+    event = None          # current BIRT/DEAT block inside an INDI
+
+    def flush():
+        nonlocal current, current_kind
+        if current is None:
+            return
+        if current_kind == "INDI":
+            p = Person(xref=current["xref"])
+            p.name = current.get("NAME", "")
+            p.given = current.get("GIVN", "")
+            p.surname = current.get("SURN", "")
+            p.sex = current.get("SEX", "")
+            for ev_name, prefix in (("BIRT", "birth"), ("DEAT", "death")):
+                ev = current.get(ev_name) or {}
+                setattr(p, f"{prefix}_date", ev.get("DATE", ""))
+                setattr(p, f"{prefix}_place", ev.get("PLAC", ""))
+            p.has_death_record = "DEAT" in current
+            p.photo_refs = current.get("OBJE", [])
+            people[p.xref] = p
+        elif current_kind == "OBJE":
+            objects[current["xref"]] = current
+        current, current_kind = None, None
+
+    for level, xref, tag, value in lines:
+        if level == 0:
+            flush()
+            event = None
+            if tag in ("INDI", "OBJE") and xref:
+                current, current_kind = {"xref": xref}, tag
+            continue
+        if current is None:
+            continue
+        if current_kind == "INDI":
+            if level == 1 and tag in ("BIRT", "DEAT"):
+                event = tag
+                current.setdefault(tag, {})
+            elif level == 1:
+                event = None
+                if tag == "NAME":
+                    current["NAME"] = value
+                elif tag == "SEX":
+                    current["SEX"] = value
+                elif tag == "OBJE":
+                    # value is either @O123@ or (rarely) a file path
+                    current.setdefault("OBJE", []).append(value)
+            elif level == 2 and event in ("BIRT", "DEAT"):
+                if tag in ("DATE", "PLAC"):
+                    current[event][tag] = value
+            elif level == 2 and tag in ("GIVN", "SURN"):
+                current[tag] = value
+            elif level == 2 and tag == "FILE":
+                current.setdefault("OBJE", []).append(value)
+        elif current_kind == "OBJE":
+            if level == 1 and tag == "TITL":
+                current["TITL"] = value
+            if level == 2 and tag == "FILE":
+                current["FILE"] = value
+            if level == 1 and tag == "FILE":
+                current["FILE"] = value
+    flush()
+    return people, objects
+
+
+# --------------------------------------------------------------------------
+# Search links (no API key needed)
+# --------------------------------------------------------------------------
+
+def search_links(p: Person):
+    q = urllib.parse.quote_plus
+    name = p.clean_name
+    by, dy = p.birth_year, p.death_year
+    place = p.death_place or p.birth_place
+    full_query = " ".join(x for x in [f'"{name}"', str(by or ""), str(dy or ""), place] if x).strip()
+    first = (p.given.split()[0] if p.given else name.split()[0] if name else "")
+    last = p.surname or (name.split()[-1] if name else "")
+    return [
+        ("Find a Grave",
+         "https://www.findagrave.com/memorial/search?" + urllib.parse.urlencode(
+             {"firstname": first, "lastname": last,
+              **({"birthyear": by} if by else {}), **({"deathyear": dy} if dy else {})})),
+        ("BillionGraves",
+         "https://billiongraves.com/search/results?" + urllib.parse.urlencode(
+             {"given_names": first, "family_names": last,
+              **({"birth_year": by} if by else {}), **({"death_year": dy} if dy else {})})),
+        ("FamilySearch (free)",
+         "https://www.familysearch.org/search/record/results?" + urllib.parse.urlencode(
+             {"q.givenName": first, "q.surname": last, "count": 20})),
+        ("Photos on the web (DuckDuckGo Images)",
+         "https://duckduckgo.com/?" + urllib.parse.urlencode({"q": full_query + " photo", "iax": "images", "ia": "images"})),
+        ("Obituary / web search",
+         "https://duckduckgo.com/?" + urllib.parse.urlencode({"q": full_query + " obituary"})),
+        ("Internet Archive",
+         "https://archive.org/search?" + urllib.parse.urlencode({"query": full_query})),
+    ]
+
+
+# --------------------------------------------------------------------------
+# Simple search: use whatever the user gives. Ask only if truly stuck.
+#
+# Rule (Timothy, 2026-12-09): search first with whatever input exists.
+# The ONLY essential is a name (first + last). Birth year, death year,
+# places, relatives, nicknames — all helpful, none required. The program
+# asks a question only when:
+#   1. there is no usable name at all, or
+#   2. results come back tied between same-name people and one extra
+#      fact (a year OR a place OR a relative) would separate them.
+# --------------------------------------------------------------------------
+
+_FILLER = {
+    "find", "search", "for", "me", "please", "a", "an", "the", "photo", "picture",
+    "of", "born", "died", "in", "from", "lived", "living", "at", "on", "was",
+    "wife", "husband", "mother", "father", "mom", "dad", "called", "nickname",
+    "his", "her", "he", "she", "my", "our", "grandpa", "grandma", "grandfather",
+    "grandmother", "great", "uncle", "aunt", "and", "or", "b", "d",
+    "everyone", "him", "them", "they", "there", "somewhere", "think", "i",
+}
+
+def parse_free_input(text):
+    """Turn a plain sentence into (Person, extra_keywords, needs).
+    needs is None when there is enough to search (a first + last name)."""
+    raw = (text or "").strip()
+    years = [int(y) for y in re.findall(r"\b(1[5-9]\d\d|20\d\d)\b", raw)]
+    nickname = ""
+    m = re.search(r'"([^"]+)"|\'([^\']+)\'', raw)
+    if m:
+        nickname = m.group(1) or m.group(2) or ""
+    m2 = re.search(r"called (?:him|her|them) ([A-Z][A-Za-z'\-]*)", raw)
+    if m2 and not nickname:
+        nickname = m2.group(1)
+    anchors = []
+    for m3 in re.finditer(r"(?:wife|husband|mother|father|spouse) (?:was |named )?([A-Z][A-Za-z'\-]*)", raw):
+        anchors.append(m3.group(1))
+    words = re.findall(r"[A-Za-z][A-Za-z'\-\.]*", raw)
+    words = [w for w in words if w.lower() not in _FILLER and not re.fullmatch(r"(1[5-9]\d\d|20\d\d)", w)]
+    # A quoted nickname like "Tip" should not become part of the legal name
+    drop = {nickname.lower()} | {a.lower() for a in anchors}
+    words = [w for w in words if w.strip(".'").lower() not in drop]
+    if len(words) < 2:
+        return None, [], "a first and last name"
+    # The name almost always comes before the first comma ("John Miller,
+    # born 1904 in Springfield, wife Mary") — trust that boundary first.
+    first_segment = raw.split(",")[0]
+    seg_words = [w for w in re.findall(r"[A-Za-z][A-Za-z'\-\.]*", first_segment)
+                 if w.lower() not in _FILLER and w.strip(".'").lower() not in drop
+                 and not re.fullmatch(r"(1[5-9]\d\d|20\d\d)", w)]
+    if len(seg_words) >= 2:
+        name_words = seg_words[:3]
+        extra = [w for w in words if w not in name_words]
+    else:
+        name_words, extra = words[:3], words[3:]
+        if len(words) >= 3 and words[2][0].islower():
+            name_words, extra = words[:2], words[2:]
+    p = Person(xref="ASK")
+    p.given = " ".join(name_words[:-1])
+    p.surname = name_words[-1]
+    p.name = p.clean_name
+    if years:
+        p.birth_date = str(min(years))
+    if len(years) >= 2:
+        p.death_date = str(max(years))
+        p.has_death_record = True
+    if extra:
+        p.birth_place = " ".join(extra)  # used as search keywords, may be a place
+    p.relatives = [x for x in ([nickname] + anchors) if x]  # extra anchor search terms
+    # Ambiguous word boundaries ("Mary Miller Springfield" vs "John Henry
+    # Miller Springfield") are NOT resolved by asking the user. Search every
+    # plausible name shape instead: first+last, first+middle+last, first two.
+    alts = []
+    if len(name_words) == 3:
+        alts = [" ".join(name_words[:2]),
+                f"{name_words[0]} {name_words[2]}",
+                " ".join(name_words)]
+    elif name_words:
+        alts = [" ".join(name_words)]
+    p.alt_names = list(dict.fromkeys(alts))
+    return p, extra, None
+
+
+def simple_search_queries(p: Person, extra_keywords=None):
+    """Progressive queries: start broad, add only what the user gave us."""
+    name = p.clean_name
+    place = " ".join(extra_keywords or []) or p.birth_place
+    queries = [f'"{n}"' for n in (getattr(p, "alt_names", None) or [name])]
+    if p.birth_year or p.death_year:
+        queries.append('"' + name + '" ' + " ".join(str(y) for y in (p.birth_year, p.death_year) if y))
+    if place:
+        queries.append(f'"{name}" {place}')
+    for rel in p.relatives:
+        queries.append(f'"{name}" "{rel}"')
+    queries.append(f'"{name}" obituary')
+    queries.append(f'"{name}" grave OR cemetery OR yearbook')
+    seen, out = set(), []
+    for q in queries:
+        if q not in seen:
+            seen.add(q); out.append(q)
+    return out
+
+
+def build_simple_report(text, cfg, out_dir: Path, do_search=False):
+    """One-person report from free-form input. Returns a summary dict;
+    summary['needs'] is set instead when there is not enough to search."""
+    p, extra, needs = parse_free_input(text)
+    if needs:
+        return {"needs": needs,
+                "message": f"I can search with just a name — could you tell me the person's {needs}?"}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    queries = simple_search_queries(p, extra)
+    candidates = ai_score(p, search_api(p, cfg, cache_path=out_dir / "search_cache.json"), cfg) if do_search else []
+    q = urllib.parse.quote_plus
+    query_rows = "".join(
+        f'<div style="margin:8px 0;font-size:18px">{html.escape(query)} &nbsp;—&nbsp; '
+        f'<a href="https://duckduckgo.com/?{urllib.parse.urlencode({"q": query + " photo", "iax": "images", "ia": "images"})}" target="_blank">photos</a> &nbsp;|&nbsp; '
+        f'<a href="https://duckduckgo.com/?{urllib.parse.urlencode({"q": query})}" target="_blank">web</a></div>'
+        for query in queries)
+    site_links = " &nbsp;|&nbsp; ".join(
+        f'<a href="{html.escape(u)}" target="_blank">{html.escape(label)}</a>'
+        for label, u in search_links(p))
+    cand_html = ""
+    for c in candidates:
+        if not c.get("url"):
+            continue
+        img = (f'<img src="{html.escape(c["image_url"])}" alt="" '
+               f'style="max-width:160px;max-height:160px;border:1px solid #999">') if c.get("image_url") else ""
+        score = (f'<div><b>AI match estimate: {c["ai_score"]}/100</b> — {html.escape(str(c.get("ai_reason","")))}</div>'
+                 if c.get("ai_score") is not None else "")
+        link = c.get("source_page") or c.get("url")
+        cand_html += (f'<div style="margin:10px 0;padding:10px;border:1px solid #ccc">{img}'
+                      f'<div><a href="{html.escape(link)}" target="_blank">{html.escape(c.get("title") or link)}</a></div>'
+                      f'<div>{html.escape(c.get("snippet","")[:300])}</div>{score}</div>')
+    doc = f"""<!doctype html><html><head><meta charset="utf-8"><title>Search: {html.escape(p.clean_name)}</title></head>
+<body style="font-family:Georgia,serif;font-size:19px;line-height:1.5;max-width:900px;margin:24px auto;padding:0 16px">
+<h1>Searching for {html.escape(p.clean_name)}</h1>
+<p>Using only what you gave me — nothing else is needed. Look through what
+came back and tap <b>That's them</b> on the right one, or just close this page.</p>
+<h2>Searches to try</h2>{query_rows}
+<h2>Family-history sites</h2><p style="font-size:18px">{site_links}</p>
+{cand_html}
+</body></html>"""
+    path = out_dir / "simple_search.html"
+    path.write_text(doc, encoding="utf-8")
+    return {"name": p.clean_name, "queries": queries, "report": str(path),
+            "candidates": len(candidates)}
+
+
+# --------------------------------------------------------------------------
+# Optional: internet search APIs
+# --------------------------------------------------------------------------
+
+def _http_json(url, headers=None, data=None, timeout=30):
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method="POST" if data else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def _cache_key(person: Person, provider: str):
+    raw = "|".join([provider, person.clean_name.lower(), str(person.birth_year or ""),
+                    str(person.death_year or ""),
+                    (person.death_place or person.birth_place or "").lower()])
+    import hashlib
+    return hashlib.sha256(raw.encode()).hexdigest()[:24]
+
+
+def search_api(person: Person, cfg: dict, max_results=8, cache_path=None):
+    """Return list of candidates: {title, url, snippet, image_url, source_page}
+
+    Scaling rules built in:
+      * cfg["search_provider"] may be a comma list ("serper,tavily,brave"):
+        providers are tried in order and the first one that returns real
+        results wins, so a free tier running dry falls through to the next.
+      * Keys may be per-provider: cfg["search_api_keys"] = {"serper": "..."}
+        (the single cfg["search_api_key"] still works for one provider).
+      * Results are cached on disk (cache_path): the same person is never
+        searched twice, so re-running a tree costs zero new queries.
+    """
+    providers = [s.strip().lower() for s in (cfg.get("search_provider") or "").split(",") if s.strip()]
+    keys = cfg.get("search_api_keys") or {}
+    cache = {}
+    if cache_path and Path(cache_path).exists():
+        try:
+            cache = json.loads(Path(cache_path).read_text(encoding="utf-8"))
+        except ValueError:
+            cache = {}
+    for provider in providers:
+        key = keys.get(provider) or cfg.get("search_api_key") or ""
+        if not key:
+            continue
+        ck = _cache_key(person, provider)
+        if ck in cache:
+            if cache[ck]:
+                return cache[ck]
+            continue  # already tried this provider for this person: no new call
+        results = _search_one(person, provider, key, max_results)
+        real = [r for r in results if r.get("url")]
+        if cache_path:
+            cache[ck] = real  # cache misses too, so re-runs cost zero queries
+            Path(cache_path).write_text(json.dumps(cache, indent=1), encoding="utf-8")
+        if real:
+            return real
+    return []
+
+
+def _search_one(person: Person, provider: str, key: str, max_results=8):
+    name = person.clean_name
+    query = " ".join(x for x in [name, str(person.birth_year or ""), str(person.death_year or ""),
+                                  person.death_place or person.birth_place, "photo obituary grave"] if x)
+    out = []
+    try:
+        if provider == "brave":
+            for endpoint, kind in (("images", "image"), ("web", "web")):
+                url = f"https://api.search.brave.com/res/v1/{endpoint}/search?" + urllib.parse.urlencode(
+                    {"q": query, "count": max_results})
+                data = _http_json(url, headers={"Accept": "application/json", "X-Subscription-Token": key})
+                results = (data.get("results") or [])
+                for item in results:
+                    if kind == "image":
+                        out.append({"title": item.get("title", ""), "url": item.get("url", ""),
+                                    "image_url": (item.get("thumbnail") or {}).get("src", ""),
+                                    "source_page": (item.get("source") or {}).get("url", item.get("url", "")),
+                                    "snippet": item.get("title", "")})
+                    else:
+                        out.append({"title": item.get("title", ""), "url": item.get("url", ""),
+                                    "image_url": "", "source_page": item.get("url", ""),
+                                    "snippet": item.get("description", "")})
+        elif provider == "serper":
+            body = json.dumps({"q": query, "num": max_results}).encode()
+            headers = {"X-API-KEY": key, "Content-Type": "application/json"}
+            data = _http_json("https://google.serper.dev/images", headers=headers, data=body)
+            for item in data.get("images", []):
+                out.append({"title": item.get("title", ""), "url": item.get("imageUrl", ""),
+                            "image_url": item.get("thumbnailUrl", "") or item.get("imageUrl", ""),
+                            "source_page": item.get("link", ""), "snippet": item.get("title", "")})
+            data = _http_json("https://google.serper.dev/search", headers=headers, data=body)
+            for item in data.get("organic", []):
+                out.append({"title": item.get("title", ""), "url": item.get("link", ""),
+                            "image_url": "", "source_page": item.get("link", ""),
+                            "snippet": item.get("snippet", "")})
+        elif provider == "tavily":
+            body = json.dumps({"api_key": key, "query": query, "max_results": max_results,
+                               "include_images": True}).encode()
+            data = _http_json("https://api.tavily.com/search",
+                              headers={"Content-Type": "application/json"}, data=body)
+            for item in data.get("results", []):
+                out.append({"title": item.get("title", ""), "url": item.get("url", ""),
+                            "image_url": "", "source_page": item.get("url", ""),
+                            "snippet": (item.get("content", "") or "")[:300]})
+            for img in data.get("images", []) or []:
+                out.append({"title": "Image result", "url": img, "image_url": img,
+                            "source_page": "", "snippet": ""})
+    except (urllib.error.URLError, urllib.error.HTTPError, ValueError, TimeoutError) as e:
+        out.append({"title": f"Search API error ({provider})", "url": "", "image_url": "",
+                    "source_page": "", "snippet": str(e)})
+    return out[: max_results * 2]
+
+
+# --------------------------------------------------------------------------
+# Optional: external AI scoring of candidates (text only, no faces)
+# --------------------------------------------------------------------------
+
+def ai_score(person: Person, candidates: list, cfg: dict):
+    base = (cfg.get("ai_base_url") or "").rstrip("/")
+    key = cfg.get("ai_api_key") or ""
+    model = cfg.get("ai_model") or ""
+    if not (base and key and model and candidates):
+        return candidates
+    facts = (f"Person: {person.clean_name}; born {person.birth_date or '?'} "
+             f"in {person.birth_place or '?'}; died {person.death_date or '?'} "
+             f"in {person.death_place or '?'}; sex {person.sex or '?'}")
+    scored = []
+    for c in candidates:
+        if not c.get("url"):
+            scored.append(c); continue
+        prompt = (
+            "You judge genealogy search results. Based ONLY on the text below, "
+            "estimate how likely this result is about the same person. "
+            "Reply with JSON only: {\"score\": 0-100, \"reason\": \"short plain reason\"}\n"
+            f"PERSON: {facts}\nRESULT TITLE: {c.get('title','')}\n"
+            f"RESULT TEXT: {c.get('snippet','')}\nRESULT URL: {c.get('url','')}"
+        )
+        try:
+            body = json.dumps({"model": model, "temperature": 0,
+                               "messages": [{"role": "user", "content": prompt}]}).encode()
+            data = _http_json(base + "/chat/completions",
+                              headers={"Authorization": f"Bearer {key}",
+                                       "Content-Type": "application/json"}, data=body)
+            txt = data["choices"][0]["message"]["content"]
+            m = re.search(r"\{.*\}", txt, re.S)
+            verdict = json.loads(m.group(0)) if m else {}
+            c = dict(c, ai_score=verdict.get("score"), ai_reason=verdict.get("reason", ""))
+        except Exception as e:  # AI is a helper only; never let it break a run
+            c = dict(c, ai_score=None, ai_reason=f"AI check unavailable: {e}")
+        scored.append(c)
+    scored.sort(key=lambda c: (c.get("ai_score") is not None, c.get("ai_score") or 0), reverse=True)
+    return scored
+
+
+# --------------------------------------------------------------------------
+# Reports
+# --------------------------------------------------------------------------
+
+def build_report(people, objects, cfg, out_dir: Path, include_living=False, do_search=False):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    missing = [p for p in people.values() if not p.has_photo]
+    have = [p for p in people.values() if p.has_photo]
+    searchable = [p for p in missing if include_living or not p.likely_living]
+    skipped_living = [p for p in missing if p not in searchable]
+
+    # CSV the user (or a helper) can work through
+    csv_path = out_dir / "missing_photos.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["person_id", "name", "birth", "birth_place", "death", "death_place",
+                    "likely_living", "found_photo_file", "notes"])
+        for p in sorted(missing, key=lambda x: x.clean_name.lower()):
+            w.writerow([p.xref, p.clean_name, p.birth_date, p.birth_place,
+                        p.death_date, p.death_place, "yes" if p.likely_living else "no", "", ""])
+
+    rows = []
+    for p in sorted(searchable, key=lambda x: x.clean_name.lower()):
+        candidates = search_api(p, cfg, cache_path=out_dir / "search_cache.json") if do_search else []
+        candidates = ai_score(p, candidates, cfg) if candidates else candidates
+        cand_html = ""
+        for c in candidates:
+            img = (f'<img src="{html.escape(c["image_url"])}" alt="" '
+                   f'style="max-width:160px;max-height:160px;border:1px solid #999">') if c.get("image_url") else ""
+            score = (f'<div><b>AI match estimate: {c["ai_score"]}/100</b> — {html.escape(str(c.get("ai_reason","")))}</div>'
+                     if c.get("ai_score") is not None else "")
+            link = c.get("source_page") or c.get("url")
+            cand_html += (f'<div style="margin:10px 0;padding:10px;border:1px solid #ccc">{img}'
+                          f'<div><a href="{html.escape(link)}" target="_blank">{html.escape(c.get("title") or link)}</a></div>'
+                          f'<div>{html.escape(c.get("snippet","")[:300])}</div>{score}</div>')
+        links = " &nbsp;|&nbsp; ".join(
+            f'<a href="{html.escape(u)}" target="_blank">{html.escape(label)}</a>'
+            for label, u in search_links(p))
+        life = " — ".join(x for x in [p.birth_date, p.death_date] if x) or "no dates in file"
+        place = p.death_place or p.birth_place or ""
+        rows.append(f"""<section style="border:2px solid #444;border-radius:10px;padding:16px;margin:16px 0">
+<h2 style="margin:0 0 6px">{html.escape(p.clean_name)}</h2>
+<div>{html.escape(life)}{(' &nbsp;·&nbsp; ' + html.escape(place)) if place else ''}</div>
+<div style="margin:10px 0;font-size:18px">{links}</div>
+{cand_html}
+<label style="font-size:18px"><input type="checkbox" style="width:22px;height:22px"> I checked this person</label>
+</section>""")
+
+    have_rows = "".join(
+        f"<li>{html.escape(p.clean_name)} — photo already in file "
+        f"({html.escape(', '.join(objects.get(r.strip('@'), {}).get('TITL', r) if r.startswith('@') else r for r in p.photo_refs))})</li>"
+        for p in sorted(have, key=lambda x: x.clean_name.lower()))
+    skipped_rows = "".join(
+        f"<li>{html.escape(p.clean_name)} (born {html.escape(p.birth_date or '?')}, no death record — skipped for privacy)</li>"
+        for p in sorted(skipped_living, key=lambda x: x.clean_name.lower()))
+
+    doc = f"""<!doctype html><html><head><meta charset="utf-8">
+<title>{APP_NAME} report</title></head>
+<body style="font-family:Georgia,serif;font-size:19px;line-height:1.5;max-width:900px;margin:24px auto;padding:0 16px">
+<h1>{APP_NAME}</h1>
+<p><b>{len(people)} people</b> in this family tree &nbsp;·&nbsp;
+<b>{len(have)} already have a photo</b> &nbsp;·&nbsp; <b>{len(missing)} do not</b>.</p>
+<p>Work down the list below. Click a blue link, look carefully, and only save a photo
+when the name, dates and place all fit. Names repeat a lot in families, so a photo with
+the right name but the wrong years is the <i>wrong person</i>.</p>
+{''.join(rows)}
+<h2>Already have a photo ({len(have)})</h2><ul>{have_rows or '<li>None</li>'}</ul>
+<h2>Skipped — may still be living ({len(skipped_living)})</h2><ul>{skipped_rows or '<li>None</li>'}</ul>
+<p style="color:#555">A printable checklist is in missing_photos.csv next to this report.
+When you have saved verified photos, fill in that file's "found_photo_file" column and a helper
+can run this program's attach mode to build a new .ged with the photos added.</p>
+</body></html>"""
+    report_path = out_dir / "report.html"
+    report_path.write_text(doc, encoding="utf-8")
+    return {"total": len(people), "have": len(have), "missing": len(missing),
+            "searchable": len(searchable), "skipped_living": len(skipped_living),
+            "report": str(report_path), "csv": str(csv_path)}
+
+
+# --------------------------------------------------------------------------
+# Attach mode: write a NEW .ged with user-verified photos added
+# --------------------------------------------------------------------------
+
+def attach_photos(ged_path, mapping_csv, out_path):
+    """mapping_csv columns: person_id, found_photo_file [, title]
+    Only photos a human has saved and listed here are added. Original untouched."""
+    rows = list(csv.DictReader(open(mapping_csv, encoding="utf-8")))
+    todo = {r["person_id"].strip(): (r["found_photo_file"].strip(), (r.get("title") or "").strip())
+            for r in rows if r.get("found_photo_file", "").strip()}
+    if not todo:
+        return 0
+    lines = Path(ged_path).read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    out, n_obj, added, current_indi = [], 0, 0, None
+    pending_objects = []
+    pending_ref = None  # OBJE line waiting until the NAME block's sub-lines end
+
+    def flush_ref():
+        nonlocal pending_ref
+        if pending_ref:
+            out.append(pending_ref)
+            pending_ref = None
+
+    for line in lines:
+        m = LINE_RE.match(line.strip())
+        level = int(m.group(1)) if m else None
+        if pending_ref and (level is not None and level <= 1):
+            flush_ref()
+        if m and level == 0:
+            current_indi = m.group(2) if m.group(3) == "INDI" else None
+            if m.group(3) == "TRLR":
+                for (oid, file_path, title) in pending_objects:
+                    ext = Path(file_path).suffix.lstrip(".").lower() or "jpg"
+                    out += [f"0 @{oid}@ OBJE", f"1 FILE {file_path}", f"2 FORM {ext}", "2 TYPE image"]
+                    if title:
+                        out.append(f"1 TITL {title}")
+                out.append(line)
+                continue
+        out.append(line)
+        if current_indi and current_indi in todo and m and level == 1 and m.group(3) == "NAME":
+            n_obj += 1
+            oid = f"O_NEW{n_obj}"
+            file_path, title = todo[current_indi]
+            pending_objects.append((oid, file_path, title))
+            pending_ref = f"1 OBJE @{oid}@"
+            added += 1
+    flush_ref()
+    Path(out_path).write_text("\n".join(out) + "\n", encoding="utf-8")
+    return added
+
+
+# --------------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------------
+
+def _config_read_path():
+    if CONFIG_PATH.exists():
+        return CONFIG_PATH
+    if getattr(sys, "frozen", False):
+        # PyInstaller build: config.json sits next to the .exe / .app
+        alt = Path(sys.executable).parent / "config.json"
+        if alt.exists():
+            return alt
+    return CONFIG_PATH
+
+
+def _config_write_path():
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent / "config.json"
+    return CONFIG_PATH
+
+
+def load_config():
+    path = _config_read_path()
+    if path.exists():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            return {}
+    return {}
+
+def save_config(cfg):
+    _config_write_path().write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------
+# Simple large-print window (Tkinter, built into Python on Mac)
+# --------------------------------------------------------------------------
+
+def run_gui():
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+    import webbrowser
+
+    cfg = load_config()
+    root = tk.Tk()
+    root.title(APP_NAME)
+    root.geometry("760x640")
+    big = ("Helvetica", 15)
+    bigb = ("Helvetica", 15, "bold")
+
+    tk.Label(root, text=APP_NAME, font=("Helvetica", 22, "bold")).pack(pady=12)
+    tk.Label(root, text="Find which people in your family tree have no photo,\n"
+                        "then search for them one at a time.", font=big).pack()
+
+    state = {"ged": tk.StringVar(value=""), "status": tk.StringVar(value="Step 1: choose your family tree (.ged) file.")}
+
+    def choose():
+        f = filedialog.askopenfilename(title="Choose your family tree file",
+                                       filetypes=[("GEDCOM files", "*.ged"), ("All files", "*.*")])
+        if f:
+            state["ged"].set(f)
+            state["status"].set("Step 2: press the big button below.")
+
+    # Simplest path: no file at all. Type whatever you know, press Search.
+    tk.Label(root, text="Or just type a name — and anything else you happen to know:",
+             font=bigb).pack(pady=(6, 2))
+    ask_var = tk.StringVar()
+    tk.Entry(root, textvariable=ask_var, font=("Helvetica", 16), width=52).pack(pady=2)
+    tk.Label(root, text="Example:  John Miller, Springfield, born 1904",
+             font=("Helvetica", 12)).pack()
+
+    def ask():
+        new_cfg = {k: e.get().strip() for k, e in fields.items()} if fields else load_config()
+        summary = build_simple_report(ask_var.get(), new_cfg, Path(__file__).with_name("output"),
+                                      do_search=bool(new_cfg.get("search_api_key")))
+        if summary.get("needs"):
+            state["status"].set(summary["message"])
+            return
+        state["status"].set(f"Searching for {summary['name']} with what you gave me. Opening results…")
+        webbrowser.open(Path(summary["report"]).as_uri())
+
+    tk.Button(root, text="Search with just that", font=bigb, command=ask).pack(pady=8, ipadx=10, ipady=6)
+    tk.Label(root, text="— or use a whole family tree file —", font=big).pack(pady=4)
+
+    tk.Button(root, text="1.  Choose family tree file (.ged)", font=bigb, command=choose).pack(pady=10, ipadx=10, ipady=6)
+    tk.Label(root, textvariable=state["ged"], font=("Helvetica", 11), wraplength=700).pack()
+    include_living = tk.BooleanVar(value=False)
+    tk.Checkbutton(root, text="Also search for people who may still be living (only with their permission)",
+                   variable=include_living, font=big, wraplength=700).pack(pady=6)
+
+    frame = tk.LabelFrame(root, text="Optional: search & AI API keys (leave blank to just get search links)", font=big)
+    frame.pack(fill="x", padx=16, pady=10)
+    fields = {}
+    for label, key, show in (("Search provider (brave / serper / tavily)", "search_provider", None),
+                             ("Search API key", "search_api_key", "*"),
+                             ("AI address (e.g. https://api.openai.com/v1)", "ai_base_url", None),
+                             ("AI API key", "ai_api_key", "*"),
+                             ("AI model name", "ai_model", None)):
+        tk.Label(frame, text=label, font=("Helvetica", 12)).pack(anchor="w", padx=8)
+        e = tk.Entry(frame, font=("Helvetica", 12), show=show or "")
+        e.insert(0, cfg.get(key, ""))
+        e.pack(fill="x", padx=8, pady=2)
+        fields[key] = e
+
+    def go():
+        if not state["ged"].get():
+            messagebox.showinfo(APP_NAME, "Please choose a .ged file first.")
+            return
+        new_cfg = {k: e.get().strip() for k, e in fields.items()}
+        save_config(new_cfg)
+        try:
+            people, objects = parse_gedcom(state["ged"].get())
+            out_dir = Path(state["ged"].get()).with_name("photo-finder-output")
+            summary = build_report(people, objects, new_cfg, out_dir,
+                                   include_living=include_living.get(),
+                                   do_search=bool(new_cfg.get("search_api_key")))
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Something went wrong:\n{e}")
+            return
+        state["status"].set(f"Done. {summary['total']} people: {summary['have']} have a photo, "
+                            f"{summary['missing']} do not. Opening your report…")
+        webbrowser.open(Path(summary["report"]).as_uri())
+
+    tk.Button(root, text="2.  Find people without photos", font=("Helvetica", 17, "bold"),
+              command=go).pack(pady=12, ipadx=12, ipady=8)
+    tk.Label(root, textvariable=state["status"], font=big, wraplength=700).pack(pady=6)
+    root.mainloop()
+
+
+# --------------------------------------------------------------------------
+# SIMPLE window: one box, one button, results. Nothing else. (For the
+# older person themselves. No keys, no settings, no questions.)
+# --------------------------------------------------------------------------
+
+def run_gui_simple():
+    import tkinter as tk
+    from tkinter import filedialog
+    import webbrowser
+
+    cfg = load_config()
+    root = tk.Tk()
+    root.title("Find Family Photos")
+    root.geometry("720x430")
+    big = ("Helvetica", 17)
+    bigb = ("Helvetica", 19, "bold")
+
+    tk.Label(root, text="Find Family Photos", font=("Helvetica", 24, "bold")).pack(pady=14)
+    tk.Label(root, text="Type a person's name — just the name is enough.",
+             font=big).pack()
+    text_var = tk.StringVar()
+    entry = tk.Entry(root, textvariable=text_var, font=("Helvetica", 18), width=44)
+    entry.pack(pady=10)
+    entry.focus_set()
+    status = tk.StringVar(value="")
+    out_dir = Path(__file__).with_name("output")
+
+    def find():
+        text = text_var.get().strip()
+        if not text:
+            status.set("Type a name in the box above, then press Find Photos.")
+            return
+        try:
+            if text.lower().endswith(".ged") and Path(text).exists():
+                people, objects = parse_gedcom(text)
+                summary = build_report(people, objects, cfg, out_dir,
+                                       do_search=bool(cfg.get("search_api_key")))
+                status.set(f"Found {summary['total']} people. "
+                           f"{summary['missing']} have no photo yet. Opening the list…")
+                webbrowser.open(Path(summary["report"]).as_uri())
+            else:
+                summary = build_simple_report(text, cfg, out_dir,
+                                              do_search=bool(cfg.get("search_api_key")))
+                if summary.get("needs"):
+                    status.set("Just type the person's first and last name in the box.")
+                    return
+                status.set(f"Here is what I found for {summary['name']}. Opening it…")
+                webbrowser.open(Path(summary["report"]).as_uri())
+        except Exception as e:
+            status.set(f"Something went wrong. Show this to whoever helps you: {e}")
+
+    tk.Button(root, text="Find Photos", font=bigb, command=find).pack(pady=8, ipadx=16, ipady=8)
+    root.bind("<Return>", lambda _e: find())
+
+    def pick_file():
+        f = filedialog.askopenfilename(title="Choose your family tree file",
+                                       filetypes=[("GEDCOM files", "*.ged"), ("All files", "*.*")])
+        if f:
+            text_var.set(f)
+            find()
+
+    tk.Button(root, text="or choose a family tree file", font=("Helvetica", 13),
+              command=pick_file).pack(pady=4)
+    tk.Label(root, textvariable=status, font=big, wraplength=660).pack(pady=10)
+    root.mainloop()
+
+
+# --------------------------------------------------------------------------
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=APP_NAME)
+    ap.add_argument("ged", nargs="?", help="Path to a .ged file")
+    ap.add_argument("--cli", action="store_true", help="Run without the window")
+    ap.add_argument("--simple", action="store_true",
+                    help="Open the SIMPLE window (one box, one button) instead of the helper window")
+    ap.add_argument("--out", default="output", help="Output folder for report + CSV")
+    ap.add_argument("--include-living", action="store_true",
+                    help="Also search for people with no death record born in the last 100 years")
+    ap.add_argument("--search", action="store_true", help="Use the configured search API")
+    ap.add_argument("--ask", metavar="TEXT",
+                    help="Simple search from whatever you type, e.g. --ask \"John Miller Springfield 1904\". "
+                         "A first + last name is the only thing required.")
+    ap.add_argument("--attach", metavar="MAPPING_CSV",
+                    help="Write a new .ged adding the verified photos listed in this CSV")
+    ap.add_argument("--output-ged", default="tree_with_photos.ged")
+    args = ap.parse_args(argv)
+
+    if args.ask:
+        cfg = load_config()
+        summary = build_simple_report(args.ask, cfg, Path(args.out),
+                                      do_search=bool(cfg.get("search_api_key")))
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    if args.attach:
+        if not args.ged:
+            ap.error("--attach needs the .ged file as the first argument")
+        n = attach_photos(args.ged, args.attach, args.output_ged)
+        print(f"Added {n} verified photo(s). New file: {args.output_ged} (original untouched)")
+        return 0
+
+    if args.cli:
+        if not args.ged:
+            ap.error("--cli needs a .ged file")
+        cfg = load_config()
+        people, objects = parse_gedcom(args.ged)
+        summary = build_report(people, objects, cfg, Path(args.out),
+                               include_living=args.include_living, do_search=args.search)
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    if args.simple:
+        run_gui_simple()
+    else:
+        run_gui()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

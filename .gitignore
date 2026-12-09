@@ -1,0 +1,12 @@
+# API keys live here — never commit them
+config.json
+
+# Build output
+dist/
+__pycache__/
+*.pyc
+
+# Generated reports and family data — never commit these
+output/
+*.ged
+photo-finder-output/
