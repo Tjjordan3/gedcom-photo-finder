@@ -216,6 +216,14 @@ def search_links(p: Person):
     first = (p.given.split()[0] if p.given else name.split()[0] if name else "")
     last = p.surname or (name.split()[-1] if name else "")
     return [
+        ("Ancestry — member photos (search is public)",
+         "https://www.ancestry.com/search/collections/1093/?" + urllib.parse.urlencode(
+             {"name": f"{first}_{last}",
+              **({"birth": by} if by else {}), **({"death": dy} if dy else {})})),
+        ("Ancestry — all records (search is public)",
+         "https://www.ancestry.com/search/?" + urllib.parse.urlencode(
+             {"name": f"{first}_{last}",
+              **({"birth": by} if by else {}), **({"death": dy} if dy else {})})),
         ("Find a Grave",
          "https://www.findagrave.com/memorial/search?" + urllib.parse.urlencode(
              {"firstname": first, "lastname": last,
