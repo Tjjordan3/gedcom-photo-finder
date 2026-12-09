@@ -1064,6 +1064,7 @@ def run_gui_simple():
     entry.pack(pady=10, ipady=4)
     entry.focus_set()
     status = tk.StringVar(value="")
+    tree_var = tk.StringVar(value="")
     info = tk.StringVar(value="")
     card = tk.Frame(root, bg=UI_CARD, highlightthickness=1,
                     highlightbackground="#ddd5c2", highlightcolor="#ddd5c2")
@@ -1073,7 +1074,7 @@ def run_gui_simple():
     tk.Label(card, textvariable=info, font=big, wraplength=680, justify="center",
              bg=UI_CARD, fg=UI_INK).pack(pady=(0, 10))
 
-    S = {"queue": [], "pi": 0, "ci": 0, "cands": [], "img": None, "prepared": set()}
+    S = {"queue": [], "pi": 0, "ci": 0, "cands": [], "img": None, "prepared": set(), "tree": ""}
 
     def person_key(p):
         return p.xref if p.xref != "ASK" else p.clean_name
@@ -1200,22 +1201,36 @@ def run_gui_simple():
 
     def find():
         text = text_var.get().strip()
-        if not text:
+        tree = S.get("tree", "")
+        if text.lower().endswith(".ged") and Path(text).exists():
+            tree, text = text, ""
+        if not text and not tree:
             status.set("Type a name in the box above, then press Find Photos.")
             return
         try:
             S["prepared"] = set(); S["pi"] = 0; S["ci"] = 0
-            if text.lower().endswith(".ged") and Path(text).exists():
-                people, _objects = parse_gedcom(text)
-                S["queue"] = [p for p in people.values() if not p.has_photo and not p.likely_living]
-                status.set(f"Found {len(people)} people. {len(S['queue'])} have no photo yet. "
-                           "We'll go one at a time.")
-            else:
+            queue = []
+            typed_key = None
+            if text:
                 p, _extra, needs = parse_free_input(text)
                 if needs:
                     status.set("Just type the person's first and last name in the box.")
                     return
-                S["queue"] = [p]
+                queue.append(p)
+                typed_key = (p.clean_name.lower(), p.birth_year)
+            if tree:
+                people, _objects = parse_gedcom(tree)
+                rest = [q for q in people.values()
+                        if not q.has_photo and not q.likely_living
+                        and (q.clean_name.lower(), q.birth_year) != typed_key]
+                queue.extend(rest)
+                if text:
+                    status.set(f"Starting with {queue[0].clean_name}, then {len(rest)} more "
+                               f"people from your tree.")
+                else:
+                    status.set(f"Found {len(people)} people. {len(rest)} have no photo yet. "
+                               "We'll go one at a time.")
+            S["queue"] = queue
             show_current()
         except Exception as e:
             status.set(f"Something went wrong. Show this to whoever helps you: {e}")
@@ -1227,10 +1242,13 @@ def run_gui_simple():
         f = filedialog.askopenfilename(title="Choose your family tree file",
                                        filetypes=[("GEDCOM files", "*.ged"), ("All files", "*.*")])
         if f:
-            text_var.set(f)
-            find()
+            S["tree"] = f
+            tree_var.set(f"Tree ready: {Path(f).name} — it will be searched after the name above.")
+            status.set("Press Find Photos when you're ready.")
 
     _btn(root, "or choose a family tree file", ("Helvetica", 13), pick_file).pack(pady=4, ipadx=8, ipady=3)
+    tk.Label(root, textvariable=tree_var, font=("Helvetica", 12),
+             bg=UI_BG, fg=UI_MUTED, wraplength=700).pack()
     tk.Label(root, textvariable=status, font=big, wraplength=700,
              bg=UI_BG, fg=UI_MUTED).pack(pady=8)
     root.mainloop()
@@ -1275,6 +1293,7 @@ def run_gui_simple_ctk():
     entry.pack(pady=12)
     entry.focus_set()
     status = ctk.StringVar(value="")
+    tree_var = ctk.StringVar(value="")
     info = ctk.StringVar(value="")
     card = ctk.CTkFrame(root, fg_color=UI_CARD, corner_radius=18, border_width=1,
                         border_color="#ddd5c2")
@@ -1284,7 +1303,7 @@ def run_gui_simple_ctk():
     ctk.CTkLabel(card, textvariable=info, font=_ctk_font(ctk, 16), wraplength=680,
                  justify="center", text_color=UI_INK).pack(pady=(0, 12))
 
-    S = {"queue": [], "pi": 0, "ci": 0, "cands": [], "img": None, "prepared": set()}
+    S = {"queue": [], "pi": 0, "ci": 0, "cands": [], "img": None, "prepared": set(), "tree": ""}
 
     def person_key(p):
         return p.xref if p.xref != "ASK" else p.clean_name
@@ -1411,22 +1430,36 @@ def run_gui_simple_ctk():
 
     def find():
         text = text_var.get().strip()
-        if not text:
+        tree = S.get("tree", "")
+        if text.lower().endswith(".ged") and Path(text).exists():
+            tree, text = text, ""
+        if not text and not tree:
             status.set("Type a name in the box above, then press Find Photos.")
             return
         try:
             S["prepared"] = set(); S["pi"] = 0; S["ci"] = 0
-            if text.lower().endswith(".ged") and Path(text).exists():
-                people, _objects = parse_gedcom(text)
-                S["queue"] = [p for p in people.values() if not p.has_photo and not p.likely_living]
-                status.set(f"Found {len(people)} people. {len(S['queue'])} have no photo yet. "
-                           "We'll go one at a time.")
-            else:
+            queue = []
+            typed_key = None
+            if text:
                 p, _extra, needs = parse_free_input(text)
                 if needs:
                     status.set("Just type the person's first and last name in the box.")
                     return
-                S["queue"] = [p]
+                queue.append(p)
+                typed_key = (p.clean_name.lower(), p.birth_year)
+            if tree:
+                people, _objects = parse_gedcom(tree)
+                rest = [q for q in people.values()
+                        if not q.has_photo and not q.likely_living
+                        and (q.clean_name.lower(), q.birth_year) != typed_key]
+                queue.extend(rest)
+                if text:
+                    status.set(f"Starting with {queue[0].clean_name}, then {len(rest)} more "
+                               f"people from your tree.")
+                else:
+                    status.set(f"Found {len(people)} people. {len(rest)} have no photo yet. "
+                               "We'll go one at a time.")
+            S["queue"] = queue
             show_current()
         except Exception as e:
             status.set(f"Something went wrong. Show this to whoever helps you: {e}")
@@ -1438,10 +1471,13 @@ def run_gui_simple_ctk():
         f = filedialog.askopenfilename(title="Choose your family tree file",
                                        filetypes=[("GEDCOM files", "*.ged"), ("All files", "*.*")])
         if f:
-            text_var.set(f)
-            find()
+            S["tree"] = f
+            tree_var.set(f"Tree ready: {Path(f).name} — it will be searched after the name above.")
+            status.set("Press Find Photos when you're ready.")
 
     _mkbtn(root, "or choose a family tree file", 13, pick_file).pack(pady=4)
+    ctk.CTkLabel(root, textvariable=tree_var, font=_ctk_font(ctk, 12),
+                 text_color=UI_MUTED, wraplength=700).pack()
     ctk.CTkLabel(root, textvariable=status, font=_ctk_font(ctk, 16), wraplength=700,
                  text_color=UI_MUTED).pack(pady=8)
     root.mainloop()
